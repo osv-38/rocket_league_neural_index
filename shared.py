@@ -6,6 +6,15 @@ from typing import Literal, get_args
 
 DATA_DIR = Path("data")
 INPUT_DIR = DATA_DIR / "lgps" / "train.parquet"
+SOURCE_HZ = 30.0
+
+
+def valid_sample_steps(steps, sample_rate):
+    # Adjacent samples on the rounded source grid span floor or ceil of the period
+    if not 0 < sample_rate <= SOURCE_HZ:
+        raise ValueError(f"sample_rate must lie in (0, {SOURCE_HZ:g}]")
+    period = SOURCE_HZ / sample_rate
+    return (steps == np.floor(period)) | (steps == np.ceil(period))
 
 OptimizerName = Literal["AdamW", "Adam", "SGD", "RMSprop", "Adagrad", "Hybrid"]
 
@@ -89,28 +98,19 @@ PLAYER_FEATURES = (
     "vel_x", "vel_y", "vel_z",
     "ang_vel_x", "ang_vel_y", "ang_vel_z",
     "rot_x", "rot_y", "rot_z", "rot_w",
+    "pitch", "yaw", "roll",
     "boost_raw", "respawn_timer", "demoed", "on_field",
-    "throttle", "steer", "handbrake", "pitch", "yaw", "roll",
-    "is_boosting", "is_holding_jump", "supersonic", "has_dodge", "is_single_jumping",
+    "throttle", "steer", "handbrake",
+    "is_boosting",
+    "supersonic", "has_dodge", "is_single_jumping",
     "is_double_jumping", "is_dodging",
     "touching_ball",
     "in_air", "on_ground", "on_ceiling", "on_backwall", "on_sidewall",
     "dodge_torque_x", "dodge_torque_y", "dodge_torque_z",
     "dodge_impulse_x", "dodge_impulse_y", "dodge_impulse_z",
     "double_jump_impulse_x", "double_jump_impulse_y", "double_jump_impulse_z",
-    "is_driving", "is_powersliding", "is_throttling", "in_reverse",
     "is_picking_up_big_boost", "is_picking_up_small_boost",
 )
-
-PLAYER_CONTROL_COLUMNS = {
-    'is_holding_jump': ('is_holding_jump', 'control_jump', 'input_jump'),
-    'is_boosting': ('is_boosting', 'control_boost', 'input_boost', 'boost_input'),
-    'handbrake': ('handbrake', 'control_handbrake', 'input_handbrake', 'is_powersliding'),
-    'throttle': ('throttle', 'throttle_scaled', 'control_throttle', 'input_throttle'),
-    'steer': ('steer', 'steer_scaled', 'control_steer', 'input_steer'),
-    **{axis: (f'control_{axis}', f'input_{axis}', f'{axis}_input', f'controls_{axis}', axis)
-       for axis in ('pitch', 'yaw', 'roll')},
-}
 
 BALL_FEATURES = (
     "ball_pos_x", "ball_pos_y", "ball_pos_z",
@@ -142,7 +142,6 @@ GOAL_COLUMNS = tuple(
 BLUE_GOAL = np.asarray((0., -5120., 321., 1785.5, 880., 642.775, 0., 1., 0.), dtype=np.float32)
 ORANGE_GOAL = np.asarray((0., 5120., 321., 1785.5, 880., 642.775, 0., -1., 0.), dtype=np.float32)
 BOOST_FEATURES = ("pos_x", "pos_y", "pos_z", "big_boost", "small_boost", "available", "refill_timer")
-BOOST_SCALE_WITHOUT_REFILL = (5000.0, 5000.0, 5000.0, 1.0, 1.0, 1.0)
 BOOST_COLUMNS = tuple(f"boost_pad_{index:02d}_{feature}" for index in range(34) for feature in BOOST_FEATURES)
 BIG_BOOST_COLUMNS = BOOST_COLUMNS[:6 * len(BOOST_FEATURES)]
 SMALL_BOOST_COLUMNS = BOOST_COLUMNS[6 * len(BOOST_FEATURES):]
@@ -175,7 +174,6 @@ class BatchDevice:
     @staticmethod
     def move(batch, device):
         return {key: value.to(device, non_blocking=True) for key, value in batch.items()}
-
 
 def quaternion_to_rocket_league_euler(quaternion_xyzw):
     quaternion = np.asarray(quaternion_xyzw)

@@ -14,8 +14,8 @@ LGPSOptimizer = OptimizerName
 class LGPSModelConfig:
     d_model: int = 128
     num_heads: int = 8
-    num_blocks: int = 4
-    loops_per_block: int = 2
+    num_blocks: int = 8
+    loops_per_block: int = 1
     ff_dim: int = 256
     expanded_geometry: bool = False
     pairwise_rank: int = 32
@@ -26,10 +26,10 @@ class LGPSModelConfig:
     horizon_seconds: float | None = None
     horizon_max: float = 30.0
     sample_rate: float = 10.0
-    model_entities: str | tuple[str, ...] = "all"
+    model_entities: str | list[str] | tuple[str, ...] = "all"
     # Train goal-only outputs: blue and orange scoring buckets, with no
     # neither class or output bucket.
-    two_way_prediction: bool = True
+    two_way_prediction: bool = False
 
     @property
     def num_outputs(self) -> int:
@@ -44,7 +44,7 @@ class LGPSTrainConfig:
     batch_size: int = 8192
     validation_batch_size: int = 8192
     effective_batch_size: int = 65536
-    epochs: int = 10
+    epochs: int = 12
     optimizer: LGPSOptimizer = "Hybrid"
     learning_rate: float = 3e-4
     muon_learning_rate: float = 2e-2
@@ -53,6 +53,7 @@ class LGPSTrainConfig:
     gradient_clip_norm: float = 1.0
     seed: int = 42
     activation_checkpointing: bool = False
+    block_compilation: bool = False
     train_split: float = 0.95
     val_split: float = 0.05
     log_interval: int = 100
@@ -62,6 +63,7 @@ class LGPSTrainConfig:
     # Remove rows from stints that finish without either team scoring.
     drop_neither: bool = False
     store_model_checkpoint: bool = False
+    entity_masking: str | list[str] | tuple[str, ...] | None = "all"
 
 @dataclass(frozen=True)
 class LGPSRuntimeConfig:
@@ -70,7 +72,6 @@ class LGPSRuntimeConfig:
     ddp_backend: str = "nccl"
     find_unused_parameters: bool = False
     amp_policy: str = "auto"
-    per_gpu_batch_size: int | None = None
     data_workers: int = 2
     prefetch_factor: int = 4
     pin_memory: bool = True
@@ -103,7 +104,9 @@ DEFAULT_TRAIN_CONFIG = LGPSTrainConfig(
     input_path=INPUT_DIR,
     optimizer="Hybrid",
     activation_checkpointing=False,
-    drop_neither=True,
+    block_compilation=True,
+    drop_neither=False,
+    entity_masking=["players", "context"],
     batch_size=8192,
     validation_batch_size=8192,
     effective_batch_size=65536,
@@ -139,7 +142,6 @@ DEFAULT_RUNTIME_CONFIG = LGPSRuntimeConfig(
     ddp_backend="nccl",
     find_unused_parameters=False,
     amp_policy="auto",
-    per_gpu_batch_size=8192,
     data_workers=2,
     prefetch_factor=2,
     pin_memory=True,

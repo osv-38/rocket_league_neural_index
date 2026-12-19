@@ -15,8 +15,3 @@ joblib
 cloudpickle
 wandb
 pandas
-xgboost
-dask[distributed]>=2024.5
-dask-cuda
-optuna
-shap

@@ -10,17 +10,12 @@ Rocket League replays collected from the following seasons and parsed with the [
 - 2024
 - 2025
 
-Testing Data:
-Rocket League replays collected from the following seasons and parsed with the AnalyzeRL Boxcars library:
-- 2026
-
 Replay Files were collected from the following sources:
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-x-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2021-22-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2022-23-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2024-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2025-replays
-- https://ballchasing.com
 
 ## [Latent Goal-Probability State](https://www.kaggle.com/models/owensingh38/latent-goal-probability-state)
 
@@ -44,7 +39,7 @@ LGPSTransformer(
   )
   (player_stream): LGPSAgent(
     (network): Sequential(
-      (0): Linear(in_features=102, out_features=128, bias=True)
+      (0): Linear(in_features=92, out_features=128, bias=True)
       (1): GELU(approximate='none')
       (2): Linear(in_features=128, out_features=128, bias=True)
       (3): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
@@ -78,7 +73,7 @@ LGPSTransformer(
   (team_embedding): Embedding(3, 128)
   (geometry): RelationalGeometry()
   (blocks): ModuleList(
-    (0-3): 4 x LGPSTransformerBlock(
+    (0-7): 8 x LGPSTransformerBlock(
       (norm1): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
       (attention): LGPSAttention(
         (q): Linear(in_features=128, out_features=128, bias=True)
@@ -158,16 +153,18 @@ LGPSTransformer(
     (global_score): Linear(in_features=128, out_features=128, bias=True)
     (player_time): Linear(in_features=128, out_features=1, bias=True)
   )
+  (mask_embedding): Embedding(5, 128)
+  (mask_norm): LayerNorm((128,), eps=1e-05, elementwise_affine=False)
 )
 ```
 
 ### Results 
 
-Model Metrics, Out-of-Sample Test Data:
-- Log Loss (Collapsed, Three-Way): 0.396244
-- Brier Score (Collapsed, Three-Way): 0.204049
-- Macro ROC-AUC: 0.785107
-- Macro PR-AUC: 0.598422
+Model Metrics, Epoch 10 Validation
+- Log Loss (Collapsed, Three-Way): 0.343071
+- Brier Score (Collapsed, Three-Way): 0.169470
+- Macro ROC-AUC: 0.760736
+- Macro PR-AUC: 0.555550
 
 ![LGPS Calibration](results/lgps/lgps_calibration.png)
 ![LGPS ROC-AUC](results/lgps/lgps_roc_auc.png)
@@ -207,58 +204,9 @@ probabilities = collapse_probabilities(logits.softmax(-1), model_config.targets_
 
 ![LGPS Architectural Summary](visualizations/lgps/lgps_architectural_summary_418EC78F4B71E4962A5B7594CDE40728_5645.png)
 
-### RLNI Calculation
+## RLNI Calculation
 
-After applying the LGPS model to all frames in a replay, we obtain RLNI values per-frame by using a "reference player", which is any agent which demonstrates its decision making in a particular observed frame-state in place for any one of the players in the match.  Utilizing the reference player as a counterfactual generates a reference state that, when compared to the actual state, produces an individual estimate for the player which is held-out in that frame.
-
-The current reference player is [Ripple v1.1](https://github.com/Rolv-Arild/Ripple-RLBot), developed by Rolv.  Ripple v1.1 is a "machine learning bot that combines behavioral cloning from 37,000 hours of SSL and RLCS replays, and over 170 in-game years (180B steps) of reinforcement learning against itself to become better."
-
-Ripple can be substituted for any bot, but this would change the raw values based on the playing capabilities of the bot which is replacing Ripple.  Additionally, we could train some sort of generative model to estimate player controller actions or trajectories, which could also provide reference actions necessary for RLNI.
-
-## [Expected Goals](https://www.kaggle.com/models/owensingh38/rl-expected-goals)
-
-Given information of a frame in which a player initiates a shot attempt (based on in-game shot recording), can we estimate the likelihood the shot attempt will eventually score?
-
-Using the frame that a shot is recorded in replay frame data, the touch initiating the shot is found by looking back and marking the last touch made by the shooting player as the shooting frame, which is where information on the shot is dervied from for the model.  
-
-Because shot and goal events are not necessarily linked in replay data, this must be done heuristically.  These events are linked by looking back 120 frames (four seconds in our 30hz replay frames data) from the frame the goal is recorded and identifying an evaluated shot row in that interval, selecting the most recent shot by the goal scorer.
-
-### Results
-
-Model Metrics, Out-of-Sample Test Data:
-- Log Loss: 0.273570
-- Brier Score: 0.082013
-- ROC-AUC: 0.908891
-
-![Expected Goals Calibration](results/xg/standard/calibration_standard.png)
-![Expected Goals ROC-AUC](results/xg/standard/roc_auc_standard.png)
-
-### Example Inference
-
-```python
-import joblib
-import polars as pl
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from analyzerl_boxcars import parse_replay
-from xg.dataset import load_training_frames, prepare_model_data, to_sparse_matrix
-
-REPLAY = "data/frames/game.replay"
-artifact = joblib.load("results/xg/standard/xg_model_standard.joblib")
-
-with TemporaryDirectory() as directory:
-    parse_replay(REPLAY, event_tagging=True).write_parquet(Path(directory) / "game_frames.parquet")
-    shots = load_training_frames(
-        directory, model_segments=artifact["model_segment"]
-    )
-
-features = prepare_model_data(shots)
-xg = artifact["model"].predict_proba(
-    to_sparse_matrix(features, artifact["feature_columns"])
-)[:, 1]
-
-scored_shots = shots.with_columns(pl.Series("xG", xg))
-```
+The LGPS model is trained with uniformly sampled masking (per-entity), replacing observed entities with a special learned embedding and prepping the model with the ability to infer valid probabilities with missing information.  To calculate the final metric, abbreviated as RLNI, a set of coalitions is generated, ranging from a frame state in which all players are masked to the observed frame state in which no players are masked.  Using the frame state with all players masked as the baseline, average marginal contributions are computed per player, weighted by the number of unmasked players in each coalition.  These are also known as [Shapley values](https://en.wikipedia.org/wiki/Shapley_value).
 
 ## License
 Apache License 2.0. See [LICENSE](LICENSE).

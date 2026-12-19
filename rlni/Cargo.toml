@@ -1,0 +1,22 @@
+[package]
+name = "rlni"
+version = "0.1.0"
+edition = "2024"
+description = "Coalition decomposition engine for the Rocket League Neural Index"
+license = "Apache-2.0"
+
+[dependencies]
+mimalloc = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

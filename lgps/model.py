@@ -204,13 +204,13 @@ class RelationalGeometry(PairwiseGeometry):
         self.pad_count = pad_count
         self.include_boosts = pad_count > 0
 
-    def forward(self, ball, players, goals, boosts, entity_teams):
+    def forward(self, ball, players, goals, boosts, entity_teams, core_mask=None, pad_mask=None):
         core = super().forward(ball, players, goals)
         batch = ball.shape[0]
-        # Do not allocate the 43-token boost layout when boosts are excluded.
-        # The selected no-boost model is exactly a nine-token model.
+        # Only ball, players and goals use the wide core features. Boosts
+        # retain their own directed geometry and the full attention mask.
         entity_count = 9 + self.pad_count
-        geometry = core.new_zeros(batch, entity_count, entity_count, geometry_width(self.expanded_geometry))
+        geometry = core.new_zeros(batch, 9, 9, geometry_width(self.expanded_geometry))
         geometry[:, :9, :9, :BASE_GEOMETRY_WIDTH] = core
         states = self.geometry_states(ball, players, goals)
         pos = torch.nan_to_num(states[..., :3])
@@ -219,26 +219,34 @@ class RelationalGeometry(PairwiseGeometry):
         live = live & torch.isfinite(players[..., :3]).all(-1)
         valid = torch.cat((torch.ones(batch, 1, device=ball.device, dtype=torch.bool),
                            live, torch.ones(batch, 2, device=ball.device, dtype=torch.bool)), 1)
+        # Keep masked players in attention without assigning physical positions.
+        pad_active = live
+        if core_mask is not None:
+            valid = valid & ~core_mask
+            pad_active = live | core_mask[:, 1:7]
+
         geometry[:, :9, :9, :BASE_GEOMETRY_WIDTH] *= (valid[:, :, None] & valid[:, None, :])[..., None]
 
+        pad_geometry = None
+        allowed = torch.zeros(batch, entity_count, entity_count, device=ball.device, dtype=torch.bool)
+        allowed[:, :9, :9] = True
+
+        if self.include_boosts:
+            pad_delta = boosts[:, None, :, :2] - pos[:, 1:7, None, :2]
+            if core_mask is not None:
+                hidden = core_mask[:, 1:7, None] | pad_mask[:, None, :]
+                pad_delta = pad_delta.masked_fill(hidden[..., None], 0.0)
+
+            pad_position = torch.cat((pad_delta / 5000.0,
+                                      pad_delta.norm(dim=-1, keepdim=True)/5000.0), -1)
+            # Both directions use player-major layout until after projection.
+            reverse = pad_position * core.new_tensor([-1., -1., 1.])
+            pad_geometry = torch.stack((pad_position, reverse))
+            allowed[:, 1:7, 9:] = pad_active[:, :, None]
+            allowed[:, 9:, 1:7] = pad_active[:, None, :]
+
         if not self.expanded_geometry:
-            pad_geometry = core.new_zeros(batch, entity_count, entity_count, 3)
-            allowed = torch.zeros(batch, entity_count, entity_count, device=ball.device, dtype=torch.bool)
-            allowed[:, :9, :9] = True
-            pad_edges = torch.zeros_like(allowed)
-
-            if self.include_boosts:
-                pad_delta = boosts[:, None, :, :2] - pos[:, 1:7, None, :2]
-                pad_position = torch.cat((pad_delta / 5000.0,
-                                          pad_delta.norm(dim=-1, keepdim=True)/5000.0), -1)
-                pad_geometry[:, 1:7, 9:] = pad_position
-                pad_geometry[:, 9:, 1:7] = pad_position.transpose(1, 2) * core.new_tensor([-1., -1., 1.])
-                allowed[:, 1:7, 9:] = live[:, :, None]
-                allowed[:, 9:, 1:7] = live[:, None, :]
-                pad_edges[:, 1:7, 9:] = live[:, :, None]
-                pad_edges[:, 9:, 1:7] = live[:, None, :]
-
-            return geometry, pad_geometry, allowed, pad_edges
+            return geometry, pad_geometry, allowed
 
         q = torch.nan_to_num(players[..., 9:13])
         q = F.normalize(q, dim=-1)
@@ -291,34 +299,17 @@ class RelationalGeometry(PairwiseGeometry):
                               angles(ball_delta)), -1)
 
         for team in (0, 1):
-            candidates = live & (teams == team)
+            candidates = live & (teams == team) & valid[:, :1]
             distances = ball_delta.norm(dim=-1).masked_fill(~candidates, float("inf"))
             nearest = candidates & (distances == distances.amin(-1, keepdim=True))
             start = BASE_GEOMETRY_WIDTH + len(RELATION_NAMES) * len(RELATION_FEATURES) + team * 4
             geometry[:, 0, 1:7, start:start+4] = torch.where(nearest[..., None], ball_rel, 0.0)
 
-        # Pads have only planar positional edges to live players.
-        pad_geometry = core.new_zeros(batch, entity_count, entity_count, 3)
-        allowed = torch.zeros(batch, entity_count, entity_count, device=ball.device, dtype=torch.bool)
-        allowed[:, :9, :9] = True
-        pad_edges = torch.zeros_like(allowed)
-
-        if self.include_boosts:
-            pad_delta = boosts[:, None, :, :2] - pos[:, 1:7, None, :2]
-            pad_position = torch.cat((pad_delta / 5000.0,
-                                      pad_delta.norm(dim=-1, keepdim=True)/5000.0), -1)
-            pad_geometry[:, 1:7, 9:] = pad_position
-            pad_geometry[:, 9:, 1:7] = pad_position.transpose(1, 2) * core.new_tensor([-1., -1., 1.])
-            allowed[:, 1:7, 9:] = live[:, :, None]
-            allowed[:, 9:, 1:7] = live[:, None, :]
-            pad_edges[:, 1:7, 9:] = live[:, :, None]
-            pad_edges[:, 9:, 1:7] = live[:, None, :]
-
-        return geometry, pad_geometry, allowed, pad_edges
+        return geometry, pad_geometry, allowed
 
 class LGPSAttention(nn.Module):
     def __init__(self, d_model, num_heads, expanded_geometry, pairwise_rank, dropout,
-                 include_boosts=True, attention_mode="standard", *, pairwise_fp32=False):
+                 include_boosts=True, attention_mode="standard", *, pairwise_fp32=False, player_start=1):
         super().__init__()
 
         if d_model % num_heads != 0:
@@ -333,6 +324,7 @@ class LGPSAttention(nn.Module):
         self.pairwise_rank = pairwise_rank
         self.attention_mode = attention_mode
         self.pairwise_fp32 = pairwise_fp32
+        self.player_start = player_start
         self.onnx_export = False
         self.capture_attention = False
         self.last_attention = None
@@ -452,28 +444,29 @@ class LGPSAttention(nn.Module):
         , nan=0.0, posinf=0.0, neginf=0.0).permute(0, 2, 3, 1)
 
     def static_geometry_bias(self, geometry, pad_geometry, core_count):
-        # Project frame-static geometry once per shared-weight block.
-        #
-        #         A transformer block is applied ``loops_per_block`` times, but its
-        #         geometry and its geometry-bias weights do not change between those
-        #         applications. Caching this projection is algebraically identical to
-        #         recomputing it on every loop while avoiding the dominant repeated MLP.
-        #
-        geometry = torch.nan_to_num(geometry, nan=0.0, posinf=0.0, neginf=0.0)
-        batch_size, entity_count = geometry.shape[:2]
-        core_bias = self.geometry_bias(geometry[:, :core_count, :core_count])
-        edge_bias = core_bias.new_zeros(batch_size, entity_count, entity_count, self.num_heads)
-        edge_bias[:, :core_count, :core_count] = core_bias
+        # Inputs are sanitized once per frame and shared across blocks.
+        core_bias = self.geometry_bias(geometry)
+        if pad_geometry is None:
+            return core_bias
 
-        if entity_count > core_count:
-            assert self.pad_geometry_bias is not None
-            pad_geometry = torch.nan_to_num(pad_geometry, nan=0.0, posinf=0.0, neginf=0.0)
-            edge_bias[:, :core_count, core_count:] = self.pad_geometry_bias(
-                pad_geometry[:, :core_count, core_count:])
-            edge_bias[:, core_count:, :core_count] = self.pad_geometry_bias(
-                pad_geometry[:, core_count:, :core_count])
+        assert self.pad_geometry_bias is not None
+        batch, pads = geometry.size(0), pad_geometry.size(3)
+        count = core_count + pads
+        bias = core_bias.new_zeros(batch, count, count, self.num_heads)
+        bias[:, :core_count, :core_count] = core_bias
 
-        return edge_bias
+        # Ball/goal-to-pad edges are always masked. Preserve their projected
+        # zero-feature values for diagnostics and the no-player layout.
+        if self.capture_bias or self.player_start is None:
+            empty = self.pad_geometry_bias(pad_geometry.new_zeros(1, 3))
+            bias[:, :core_count, core_count:] = empty
+            bias[:, core_count:, :core_count] = empty
+        if self.player_start is not None:
+            players = slice(self.player_start, self.player_start + 6)
+            forward, reverse = self.pad_geometry_bias(pad_geometry).unbind(0)
+            bias[:, players, core_count:] = forward
+            bias[:, core_count:, players] = reverse.transpose(1, 2)
+        return bias
 
     def forward(
         self,
@@ -482,7 +475,7 @@ class LGPSAttention(nn.Module):
         entity_type_features,
         entity_team_features,
         entity_role_features,
-        pad_geometry, allowed, pad_edges, core_count, static_geometry_bias=None,
+        pad_geometry, allowed, core_count, static_geometry_bias=None,
         *, mask_standard=False,
     ):
         streams = torch.nan_to_num(streams, nan=0.0, posinf=0.0, neginf=0.0)
@@ -583,6 +576,7 @@ class LGPSTransformerBlock(nn.Module):
     def __init__(self, config, *, pairwise_fp32=False):
         super().__init__()
 
+        entities = normalize_model_entities(config.model_entities)
         self.norm1 = nn.LayerNorm(config.d_model)
         self.attention = LGPSAttention(
             config.d_model,
@@ -590,8 +584,9 @@ class LGPSTransformerBlock(nn.Module):
             config.expanded_geometry,
             config.pairwise_rank,
             config.dropout,
-            include_boosts=("big_boosts" in config.model_entities or "small_boosts" in config.model_entities),
+            include_boosts=("big_boosts" in entities or "small_boosts" in entities),
             attention_mode=config.attention_mode,
+            player_start=int("ball" in entities) if "players" in entities else None,
             pairwise_fp32=pairwise_fp32,
         )
         self.norm2 = nn.LayerNorm(config.d_model)
@@ -610,7 +605,7 @@ class LGPSTransformerBlock(nn.Module):
         entity_type_features,
         entity_team_features,
         entity_role_features,
-        pad_geometry, allowed, pad_edges, core_count, static_geometry_bias=None,
+        pad_geometry, allowed, core_count, static_geometry_bias=None,
         *, mask_standard=False,
     ):
         normalized = self.norm1(streams)
@@ -620,7 +615,7 @@ class LGPSTransformerBlock(nn.Module):
             entity_type_features,
             entity_team_features,
             entity_role_features,
-            pad_geometry, allowed, pad_edges, core_count, static_geometry_bias, mask_standard=mask_standard,
+            pad_geometry, allowed, core_count, static_geometry_bias, mask_standard=mask_standard,
         )
         streams = streams + updates
         return streams + self.ffn(self.norm2(streams))
@@ -668,11 +663,50 @@ class LearnedQueryPooling(nn.Module):
         return pooled[:, 0]
 
 
+def _present_players(players):
+    return ((players[..., PLAYER_FEATURES.index("on_field")] > 0.5)
+            | (players[..., PLAYER_FEATURES.index("demoed")] > 0.5))
+
+
+ENTITY_MASK_SLICES = {
+    "ball": slice(0, 1), "players": slice(1, 7), "goals": slice(7, 9),
+    "big_boosts": slice(9, 15), "small_boosts": slice(15, 43), "context": slice(43, 44),
+}
+
+
+def masking_entities(entity_masking, model_entities="all"):
+    if entity_masking is None or (isinstance(entity_masking, (list, tuple)) and not entity_masking):
+        return ()
+    if isinstance(entity_masking, str) and entity_masking != "all":
+        entity_masking = [entity_masking]
+    selected = normalize_model_entities(entity_masking)
+    available = normalize_model_entities(model_entities)
+    return tuple(name for name in selected if name in available)
+
+
+def sample_entity_mask(players, entity_masking="all", model_entities="all", *, generator=None):
+    # Use the full entity order even when the model selects a subset.
+    # Ball, six players, two goals, six big pads, 28 small pads, context.
+    # Pearl uniform masking gives every possible number of hidden entities
+    # equal probability, with equal odds for each entity within a frame.
+    selected = masking_entities(entity_masking, model_entities)
+    if not selected:
+        return torch.zeros(players.shape[0], 44, dtype=torch.bool, device=players.device)
+    probability = torch.rand(players.shape[0], 1, device=players.device, generator=generator)
+    mask = torch.rand(players.shape[0], 44, device=players.device, generator=generator) < probability
+    for name, columns in ENTITY_MASK_SLICES.items():
+        if name not in selected:
+            mask[:, columns] = False
+    mask[:, 1:7] &= _present_players(players)
+    return mask
+
+
 class LGPSTransformer(nn.Module):
     def __init__(self, config: LGPSModelConfig = LGPSModelConfig(), aux_tasks=None):
         super().__init__()
         self.config = config
         self.model_entities = normalize_model_entities(config.model_entities)
+
         entity_indices = torch.tensor(
             ([0] if "ball" in self.model_entities else [])
             + (list(range(1, 7)) if "players" in self.model_entities else [])
@@ -804,7 +838,17 @@ class LGPSTransformer(nn.Module):
             dtype=torch.long,
         )
 
-    def encode_streams(self, ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams):
+        # One learned vector per encoder. Players share a vector across both teams.
+        mask_types = torch.tensor([0] + [1] * 6 + [2] * 2 + [3] * 6 + [4] * 28)
+        self.register_buffer('mask_types', mask_types[entity_indices], persistent=False)
+        # Mask vectors are learned for the five attention entity types only.
+        # Game context is concatenated after attention and is omitted entirely
+        # when masked.
+        self.mask_embedding = nn.Embedding(5, config.d_model)
+        self.mask_norm = nn.LayerNorm(config.d_model, elementwise_affine=False)
+
+    def encode_streams(self, ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams,
+                       hidden=None):
         streams = []
 
         if "ball" in self.model_entities:
@@ -832,10 +876,15 @@ class LGPSTransformer(nn.Module):
                 small_boosts / small_boosts.new_tensor([5000., 5000., 5000., 1., 1., 1., 4.])))
 
         streams = torch.cat(streams, dim=1)
+
+        if hidden is not None:
+            masked = self.mask_norm(self.mask_embedding(self.mask_types)).to(streams.dtype)
+            streams = torch.where(hidden[..., None], masked, streams)
+
         return streams + self.type_embedding(entity_types)[None] + self.team_embedding(entity_teams)
 
     def forward(self, ball, players, goals, entity_types, entity_teams, game_context,
-                big_boosts=None, small_boosts=None, return_aux=False):
+                big_boosts=None, small_boosts=None, return_aux=False, entity_mask=None):
         if entity_types.ndim == 2:
             entity_types = entity_types[0]
 
@@ -862,8 +911,29 @@ class LGPSTransformer(nn.Module):
         else:
             raise ValueError("entity_teams must have shape (entities,) or (batch, entities)")
 
+        # Remove raw state before encoding and nearest-player selection.
+        hidden = None
+        if entity_mask is not None:
+            if entity_mask.dtype != torch.bool or entity_mask.shape != (batch, 44):
+                raise ValueError("entity_mask must be a boolean tensor of shape (batch, 44)")
+
+            # Explicit masks may cover padded roster slots in smaller playlists.
+            entity_mask = entity_mask.clone()
+            entity_mask[:, 1:7] &= _present_players(players)
+            hidden = entity_mask.index_select(1, self.entity_indices)
+            ball = ball.masked_fill(entity_mask[:, :1], 0.0)
+            players = players.masked_fill(entity_mask[:, 1:7, None], 0.0)
+            goals = goals.masked_fill(entity_mask[:, 7:9, None], 0.0)
+            game_context = game_context.masked_fill(entity_mask[:, 43:], 0.0)
+
+            if big_boosts is not None:
+                big_boosts = big_boosts.masked_fill(entity_mask[:, 9:15, None], 0.0)
+
+            if small_boosts is not None:
+                small_boosts = small_boosts.masked_fill(entity_mask[:, 15:43, None], 0.0)
+
         current = self.encode_streams(
-            ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams,
+            ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams, hidden,
         )
         current_boosts = None if big_boosts is None and small_boosts is None else torch.cat(
             tuple(value for value in (big_boosts, small_boosts) if value is not None), dim=1)
@@ -872,19 +942,25 @@ class LGPSTransformer(nn.Module):
             with torch.autocast(device_type=ball.device.type, enabled=False):
                 full_teams = entity_teams.new_full((batch, 43), 2)
                 full_teams[:, self.entity_indices] = entity_teams
-                full_geometry, full_pad_geometry, full_allowed, full_pad_edges = self.geometry(
+                geometry, pad_geometry, allowed = self.geometry(
                     ball.float(), players.float(), goals.float(),
-                    current_boosts.float() if current_boosts is not None else None, full_teams)
+                    current_boosts.float() if current_boosts is not None else None, full_teams,
+                    core_mask=None if entity_mask is None else entity_mask[:, :9],
+                    pad_mask=None if hidden is None else hidden[:, self.core_count:],
+                )
 
-            selected = self.geometry_indices
-            geometry = full_geometry.index_select(1, selected).index_select(2, selected)
-            pad_geometry = full_pad_geometry.index_select(1, selected).index_select(2, selected)
-            allowed = full_allowed.index_select(1, selected).index_select(2, selected)
-            pad_edges = full_pad_edges.index_select(1, selected).index_select(2, selected)
+            # The default layout already has all nine core tokens in order.
+            # Boost slots are packed by selection, even for small boosts alone.
+            if self.core_count != 9:
+                selected = self.geometry_indices
+                core = selected[:self.core_count]
+                geometry = geometry.index_select(1, core).index_select(2, core)
+                allowed = allowed.index_select(1, selected).index_select(2, selected)
             geometry = torch.nan_to_num(geometry, nan=0.0, posinf=0.0, neginf=0.0).to(current.dtype)
-            pad_geometry = torch.nan_to_num(pad_geometry, nan=0.0, posinf=0.0, neginf=0.0).to(current.dtype)
+            if pad_geometry is not None:
+                pad_geometry = torch.nan_to_num(pad_geometry, nan=0.0, posinf=0.0, neginf=0.0).to(current.dtype)
         else:
-            geometry = pad_geometry = pad_edges = None
+            geometry = pad_geometry = None
             allowed = torch.ones(
                 batch, entity_count, entity_count, device=ball.device, dtype=torch.bool
             )
@@ -904,7 +980,7 @@ class LGPSTransformer(nn.Module):
 
             for _ in range(self.loops_per_block):
                 state = current + self.loop_embeddings[loop_index].view(1, 1, -1)
-                current = block(state, geometry, types, teams, roles, pad_geometry, allowed, pad_edges,
+                current = block(state, geometry, types, teams, roles, pad_geometry, allowed,
                                 self.core_count, static_geometry_bias)
                 loop_index += 1
 
@@ -912,6 +988,10 @@ class LGPSTransformer(nn.Module):
         pooled = self.pool(shared)
         context = (self.context_token(game_context.float() / self.context_scale) if "context" in self.model_entities
                    else current.new_zeros(batch, self.config.d_model))
+
+        if entity_mask is not None and "context" in self.model_entities:
+            context = context.masked_fill(entity_mask[:, 43, None], 0.0)
+
         logits = self.head(torch.cat((pooled, context), dim=-1))
 
         if return_aux and self.aux_tasks:
@@ -961,13 +1041,48 @@ def lgps_checkpoint_config(checkpoint):
 
 def load_lgps_weights(model, state, *, include_aux=False):
     prefixes = ('ball_state_aux.', 'next_touch_aux.')
-    # Goal-only inference can omit auxiliary heads, whose shapes may vary by run.
-    inference_state = dict(state)
+    # Older training runs may include a reconstruction head.
+    inference_state = {name: value for name, value in state.items()
+                       if not name.startswith('player_masking.')}
+
     if not include_aux:
-        inference_state = {name: value for name, value in state.items() if not name.startswith(prefixes)}
+        inference_state = {name: value for name, value in inference_state.items()
+                           if not name.startswith(prefixes)}
         inference_state.update({name: value for name, value in model.state_dict().items()
                                 if name.startswith(prefixes)})
+
+    # Older checkpoints have no separately trained mask weights.
+    if 'mask_embedding.weight' not in inference_state:
+        inference_state['mask_embedding.weight'] = model.mask_embedding.weight.detach()
+    elif inference_state['mask_embedding.weight'].shape[0] > model.mask_embedding.weight.shape[0]:
+        inference_state['mask_embedding.weight'] = inference_state['mask_embedding.weight'][:5]
+
     model.load_state_dict(inference_state, strict=True)
+
+
+def _export_inputs(model, batch, device):
+    import numpy as np
+
+    types = LGPSEntityTokenizer(model_entities=model.model_entities).entity_types
+    ball = torch.zeros(batch, len(BALL_FEATURES))
+    ball[:, :3] = torch.tensor([200.0, -100.0, 300.0])
+    players = torch.zeros(batch, 6, len(PLAYER_FEATURES))
+    players[:, :, :3] = torch.arange(6).view(1, 6, 1) * 100.0
+    players[:, :, PLAYER_FEATURES.index('on_field')] = 1.0
+    players[:, :, PLAYER_FEATURES.index('rot_w')] = 1.0
+    inputs = dict(
+        ball=ball, players=players,
+        goals=torch.from_numpy(np.stack((BLUE_GOAL, ORANGE_GOAL))).unsqueeze(0).repeat(batch, 1, 1),
+        entity_types=types,
+        entity_teams=LGPSEntityTokenizer.entity_teams[model.entity_indices.cpu()].expand(batch, -1).clone(),
+        game_context=torch.tensor([[100.0, 0.0, 0.0, 1.0, 2.0]]).repeat(batch, 1),
+    )
+    if 'big_boosts' in model.model_entities:
+        inputs['big_boosts'] = torch.zeros(batch, 6, 7)
+    if 'small_boosts' in model.model_entities:
+        inputs['small_boosts'] = torch.zeros(batch, 28, 7)
+    inputs['entity_mask'] = torch.zeros(batch, 44, dtype=torch.bool)
+    return {name: value.to(device) for name, value in inputs.items()}
 
 
 def lgps_convert_to_onnx(checkpoint_path, output_path=None):
@@ -986,29 +1101,8 @@ def lgps_convert_to_onnx(checkpoint_path, output_path=None):
     model = LGPSTransformer(config).eval()
     load_lgps_weights(model, state)
 
-    entities = normalize_model_entities(config.model_entities)
-    types = LGPSEntityTokenizer(model_entities=entities).entity_types
-    ball = torch.zeros(2, len(BALL_FEATURES))
-    ball[:, :3] = torch.tensor([200.0, -100.0, 300.0])
-    players = torch.zeros(2, 6, len(PLAYER_FEATURES))
-    players[:, :, :3] = torch.arange(6).view(1, 6, 1) * 100.0
-    players[:, :, PLAYER_FEATURES.index('on_field')] = 1.0
-    players[:, :, PLAYER_FEATURES.index('rot_w')] = 1.0
-    goals = torch.from_numpy(np.stack((BLUE_GOAL, ORANGE_GOAL))).unsqueeze(0).repeat(2, 1, 1)
-    teams = LGPSEntityTokenizer.entity_teams[model.entity_indices].expand(2, -1).clone()
-    context = torch.tensor([[100.0, 0.0, 0.0, 1.0, 2.0]]).repeat(2, 1)
-    arguments = [ball, players, goals, types, teams, context]
-    names = ['ball', 'players', 'goals', 'entity_types', 'entity_teams', 'game_context']
-
-    if 'big_boosts' in entities:
-        arguments.append(torch.zeros(2, 6, 7))
-        names.append('big_boosts')
-    elif 'small_boosts' in entities:
-        arguments.append(None)
-
-    if 'small_boosts' in entities:
-        arguments.append(torch.zeros(2, 28, 7))
-        names.append('small_boosts')
+    entities = model.model_entities
+    arguments = _export_inputs(model, 2, 'cpu')
 
     # The ONNX exporter currently gives incorrect quadrants for atan2 in
     # relational geometry. Trace its equivalent atan/where expression.
@@ -1033,10 +1127,7 @@ def lgps_convert_to_onnx(checkpoint_path, output_path=None):
         return torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0) @ value
 
     batch = torch.export.Dim('batch', min=1, max=8192)
-    shapes = tuple(None if value is None or name == 'entity_types' else {0: batch}
-                   for name, value in zip(
-                       ['ball', 'players', 'goals', 'entity_types', 'entity_teams',
-                        'game_context', 'big_boosts', 'small_boosts'], arguments))
+    shapes = {name: None if name == 'entity_types' else {0: batch} for name in arguments}
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     for block in model.blocks:
@@ -1045,10 +1136,10 @@ def lgps_convert_to_onnx(checkpoint_path, output_path=None):
     try:
         torch.atan2 = export_atan2
         F.scaled_dot_product_attention = export_attention
-        torch.onnx.export(model, tuple(arguments), output_path,
-                          input_names=names, output_names=['logits'],
+        torch.onnx.export(model, (), output_path, kwargs=arguments,
+                          input_names=list(arguments), output_names=['logits'],
                           dynamic_shapes=shapes, opset_version=18,
-                          dynamo=True, external_data=False)
+                          dynamo=True, external_data=False, verbose=False)
     finally:
         torch.atan2 = original_atan2
         F.scaled_dot_product_attention = original_attention
@@ -1075,18 +1166,14 @@ def lgps_convert_to_onnx(checkpoint_path, output_path=None):
     onnx.checker.check_model(exported_model)
     session = ort.InferenceSession(str(output_path), providers=['CPUExecutionProvider'])
 
+    input_names = {item.name for item in session.get_inputs()}
     for size in (1, 2, 3):
-        example = tuple(value if value is None or index == 3 else value[:1].repeat(
-            (size,) + (1,) * (value.ndim - 1))
-            for index, value in enumerate(arguments))
-
+        example = _export_inputs(model, size, 'cpu')
+        example['entity_mask'][1:, ::2] = True
         with torch.inference_mode():
-            expected = model(*example).numpy()
+            expected = model(**example).numpy()
 
-        argument_names = ('ball', 'players', 'goals', 'entity_types', 'entity_teams',
-                          'game_context', 'big_boosts', 'small_boosts')
-        feed = {name: value.numpy() for name, value in zip(argument_names, example)
-                if name in {item.name for item in session.get_inputs()} and value is not None}
+        feed = {name: example[name].numpy() for name in input_names}
         actual = session.run(None, feed)[0]
         np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
 
@@ -1097,8 +1184,6 @@ def lgps_convert_to_torchscript(checkpoint_path, output_path=None, device='cpu',
     # Export a native LGPS checkpoint as a fixed-batch TorchScript goal model.
     from pathlib import Path
 
-    import numpy as np
-
     checkpoint_path = Path(checkpoint_path)
     output_path = Path(output_path) if output_path is not None else checkpoint_path.with_suffix('.torchscript.pt')
 
@@ -1107,39 +1192,18 @@ def lgps_convert_to_torchscript(checkpoint_path, output_path=None, device='cpu',
     model = LGPSTransformer(config).to(device).eval()
     load_lgps_weights(model, state)
 
-    entities = normalize_model_entities(config.model_entities)
-    types = LGPSEntityTokenizer(model_entities=entities).entity_types
-
+    entities = model.model_entities
     if batch_size < 1:
         raise ValueError('batch_size must be positive')
 
-    batch = batch_size
-    arguments = [
-        torch.zeros(batch, len(BALL_FEATURES)),
-        torch.zeros(batch, 6, len(PLAYER_FEATURES)),
-        torch.from_numpy(np.stack((BLUE_GOAL, ORANGE_GOAL))).unsqueeze(0).repeat(batch, 1, 1),
-        types,
-        LGPSEntityTokenizer.entity_teams[model.entity_indices.cpu()].expand(batch, -1).clone(),
-        torch.zeros(batch, len(CONTEXT_FEATURES)),
-    ]
-
-    if 'big_boosts' in entities:
-        arguments.append(torch.zeros(batch, 6, 7))
-
-    if 'small_boosts' in entities:
-        if 'big_boosts' not in entities:
-            raise ValueError('TorchScript export requires big_boosts when small_boosts are configured')
-
-        arguments.append(torch.zeros(batch, 28, 7))
-
-    arguments = [value.to(device) for value in arguments]
+    arguments = _export_inputs(model, batch_size, device)
 
     # Geometry mask assignments are specialized to this batch size by tracing.
     # Inference pads the last batch and trims its extra output rows.
     with torch.inference_mode():
-        traced = torch.jit.trace(model, tuple(arguments), strict=False, check_trace=False)
-        expected = model(*arguments)
-        actual = traced(*arguments)
+        traced = torch.jit.trace(model, example_kwarg_inputs=arguments, strict=False, check_trace=False)
+        expected = model(**arguments)
+        actual = traced(**arguments)
         torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1156,6 +1220,7 @@ def lgps_convert_to_torchscript(checkpoint_path, output_path=None, device='cpu',
     loaded = torch.jit.load(str(output_path), map_location=device).eval()
 
     with torch.inference_mode():
-        torch.testing.assert_close(loaded(*arguments), expected, rtol=1e-4, atol=1e-4)
+        arguments['entity_mask'][::2, ::2] = True
+        torch.testing.assert_close(loaded(**arguments), model(**arguments), rtol=1e-4, atol=1e-4)
 
     return output_path

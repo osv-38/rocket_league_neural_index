@@ -142,33 +142,31 @@ def _tokens(frame: pl.DataFrame, values: dict[str, np.ndarray], model,
     return [canonical[index] for index in entity_indices]
 
 
-def _player_name_map(frame: pl.DataFrame) -> dict[int, str]:
-    rosters = {0: [], 1: []}
-
-    for slot in range(1, 7):
-        name_column = f"player_{slot}_name"
-        team_column = f"player_{slot}_team_id"
-
-        if name_column not in frame.columns or team_column not in frame.columns:
+def _player_name_map(frame: pl.DataFrame, source: pl.DataFrame) -> dict[int, str]:
+    # LGPS ranks players within each team by exposure, so replay slots can move.
+    names_by_id = {}
+    for column in source.columns:
+        if not column.startswith("player_") or not column.endswith("_name"):
             continue
 
-        names = frame[name_column].drop_nulls().unique().to_list()
-        teams = frame[team_column].drop_nulls().unique().to_list()
-
-        if len(names) != 1 or len(teams) != 1:
-            continue
-
-        team = int(teams[0])
-        name = str(names[0]).strip()
-
-        if team in rosters and name:
-            rosters[team].append((slot, name))
+        key = column.removesuffix("_name") + "_id"
+        if key in source.columns:
+            for player_id, name in source.select(key, column).drop_nulls().unique().iter_rows():
+                if player_id != "" and str(name).strip():
+                    names_by_id[str(player_id)] = str(name).strip()
 
     player_names = {}
+    for slot in lgps_inference._player_slots(frame):
+        if slot is None:
+            continue
 
-    for team, roster in rosters.items():
-        for player_index, (_, name) in enumerate(sorted(roster), start=1):
-            player_names[team * 3 + player_index] = name
+        key = f"player_{slot}_id"
+        label = f"player_{slot}_name"
+        name = names_by_id.get(str(frame[key][0])) if key in frame.columns else None
+        if not name and label in frame.columns:
+            name = frame[label][0]
+        if name:
+            player_names[slot] = str(name).strip()
 
     return player_names
 
@@ -329,7 +327,7 @@ class LGPSAttentionGraph(LGPSVisualizer):
         model_path: str | Path = lgps_inference.MODEL_PATH,
         *,
         render_mode: str = "2d",
-        sample_rate: float = 10.0,
+        sample_rate: float | None = None,
         device: str = "cpu",
         threads: int | None = None,
         top_k: int = 1,
@@ -384,7 +382,6 @@ class LGPSAttentionGraph(LGPSVisualizer):
                                 if name in source_columns]
                 player_name_columns = [f"player_{slot}_name" for slot in range(1, 7)
                                        if f"player_{slot}_name" in source_columns]
-                player_names = _player_name_map(source_frame)
                 active_player_slots = _active_player_slots(source_frame)
                 clock_column = next((name for name in
                                      ("frame_seconds_elapsed", "seconds_elapsed")
@@ -404,7 +401,9 @@ class LGPSAttentionGraph(LGPSVisualizer):
                 prediction_frame_numbers = (
                     scored["frame_number"].cast(pl.Float64).to_numpy()
                     if "frame_number" in scored.columns
-                    else np.arange(scored.height, dtype=np.float64) * (30.0 / sample_rate)
+                    else np.arange(scored.height, dtype=np.float64) * (
+                        lgps_inference.SOURCE_HZ / (sample_rate or lgps_inference.DEFAULT_MODEL_CONFIG.sample_rate)
+                    )
                 )
                 source_metadata = (
                     source_frame.select(metadata_columns)
@@ -413,6 +412,7 @@ class LGPSAttentionGraph(LGPSVisualizer):
                 position_frame = lgps_inference._prepare_if_needed(
                     source_frame, sample_rate=30.0,
                 )
+                player_names = _player_name_map(position_frame, source_frame)
                 del source_frame
                 model, torch = _load_model(model_path, device, threads)
 
@@ -478,15 +478,6 @@ class LGPSAttentionGraph(LGPSVisualizer):
         source_scores = source_scores[source_unique_indices]
         source_active = source_active[source_unique_indices]
         render_frames = source_frame_numbers.copy()
-
-        def interpolate(values: np.ndarray, sample_frames: np.ndarray) -> np.ndarray:
-            values = np.asarray(values)
-            flat = values.reshape(values.shape[0], -1)
-            interpolated = np.column_stack([
-                np.interp(render_frames, sample_frames, flat[:, column])
-                for column in range(flat.shape[1])
-            ])
-            return interpolated.reshape((len(render_frames),) + values.shape[1:])
 
         def interpolate_active_lgps(values: np.ndarray) -> np.ndarray:
             values = np.asarray(values)
@@ -1305,7 +1296,7 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
     def replay_title(self, replay):
         title = self.metadata_value(
             replay,
-            ("match_title", "replay_title", "event_title", "match_name", "replay_name"),
+            ("replay_name", "match_title", "replay_title", "event_title", "match_name"),
         )
 
         if title:
@@ -1406,11 +1397,10 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
         model_path: str | Path = lgps_inference.MODEL_PATH,
         *,
         output_dir: str | Path | None = None,
-        sample_rate: float = 10.0,
+        sample_rate: float | None = None,
         device: str = "cpu",
         threads: int | None = None,
         show: bool = True,
-        fix_context: bool = False,
     ):
         output_directory = self.output_directory if output_dir is None else Path(output_dir)
         model_path = Path(model_path).expanduser().resolve()
@@ -1438,7 +1428,6 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
                     device=device,
                     threads=threads,
                     sample_rate=sample_rate,
-                    fix_context=fix_context,
                 )
 
                 if not scored_paths:
@@ -1456,6 +1445,9 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
                 for scored_path in scored_paths:
                     scored = lgps_inference._read_frame(scored_path)
 
+                    raw = source_frame if source_frame is not None else lgps_inference._read_frame(
+                        source / scored_path.relative_to(temporary_path / "scored")
+                    )
                     if source_replay_id is not None:
                         metadata = [pl.lit(source_replay_id).alias("replay_id")]
                         for name in ("blue_team_name", "orange_team_name"):
@@ -1465,6 +1457,12 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
 
                     if "replay_id" not in scored.columns:
                         raise ValueError("Replay frames must include replay_id to name the probability plot")
+
+                    if "replay_name" in raw.columns and "replay_id" in raw.columns:
+                        names = raw.group_by("replay_id").agg(pl.col("replay_name").drop_nulls().first())
+                        scored = scored.drop("replay_name", strict=False).join(
+                            names, on="replay_id", how="left", maintain_order="left",
+                        )
 
                     for replay in scored.partition_by("replay_id", maintain_order=True):
                         replay_id = replay.get_column("replay_id")[0]
@@ -1502,12 +1500,15 @@ class LGPSSummaryGraph(LGPSVisualizer):
                                    ("orange_team_name", "Orange"))
         )
 
-    def frame_tokens(self, frame, values, model):
+    def frame_tokens(self, frame, values, model, source=None):
         blue_name, orange_name = self.team_names(frame)
-        tokens = _tokens(frame, values, model, _player_name_map(frame))
+        names = _player_name_map(frame, frame if source is None else source)
+        tokens = _tokens(frame, values, model, names)
         for token in tokens:
             if token["kind"] == "goal":
                 token["label"] = f"{(blue_name, orange_name)[token['team']]} Goal"
+            elif token["kind"] == "player" and token["team"] == 2:
+                token["label"] = "Empty player slot"
             elif token["kind"] == "player" and token["label"] == "Player":
                 slot = token["index"] - (3 if token["team"] == 1 else 0)
                 token["label"] = f"{(blue_name, orange_name)[token['team']]} Player {slot}"
@@ -1950,7 +1951,7 @@ class LGPSSummaryGraph(LGPSVisualizer):
         replay_id: str | None = None,
         frame_index: int | None = None,
         output_dir: str | Path | None = None,
-        sample_rate: float = 10.0,
+        sample_rate: float | None = None,
         device: str = "cpu",
         threads: int | None = None,
         show: bool = True,
@@ -2031,16 +2032,9 @@ class LGPSSummaryGraph(LGPSVisualizer):
                     if not matching_frame.is_empty():
                         raw_frame = matching_frame
                 source_row = raw_frame.row(0, named=True) if not raw_frame.is_empty() else {}
-                metadata_names = {
-                    "blue_team_name", "orange_team_name",
-                }
-                metadata_names.update(
-                    name for name in source_row
-                    if name.startswith("player_") and name.endswith("_name")
-                )
                 metadata_updates = [
                     pl.lit(source_row[name]).alias(name)
-                    for name in metadata_names
+                    for name in ("blue_team_name", "orange_team_name")
                     if name in source_row and source_row[name] is not None
                 ]
                 if metadata_updates:
@@ -2130,7 +2124,7 @@ class LGPSSummaryGraph(LGPSVisualizer):
                 )[0]
                 scoreboard = self.frame_metadata(frame, selected_index)
                 team_names = self.team_names(frame)
-                frame_tokens = self.frame_tokens(frame, values, model)
+                frame_tokens = self.frame_tokens(frame, values, model, raw_frame)
 
                 figure = plt.figure(figsize=(52, 15.5), facecolor=self.background_color)
                 figure.suptitle("LGPS Architectural Summary", color=self.text_color,

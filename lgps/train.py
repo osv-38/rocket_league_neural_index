@@ -18,7 +18,7 @@ from .targets import collapse_probabilities
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.checkpoint import checkpoint
 from .dataset import LGPSDataset, cleanup_training_cache
-from .model import LGPSTransformer
+from .model import LGPSTransformer, load_lgps_weights, masking_entities, sample_entity_mask
 from .evaluate import (
     WandbAdapter, LGPSResults, evaluate_model,
 )
@@ -188,13 +188,14 @@ class LGPSTrainer:
         self.test_loader = test_loader
         self.config = config
         self.model_config = model_config
+        self.entity_masking = masking_entities(config.entity_masking, model_config.model_entities)
         self.context = context
         self.device = context.device
         self.runtime_config = runtime_config or LGPSRuntimeConfig(
             device=self.device.type,
             world_size=context.world_size,
         )
-        self.batch_size = self.runtime_config.per_gpu_batch_size or config.batch_size
+        self.batch_size = config.batch_size
         physical_batch_size = (
             self.batch_size * self.context.world_size
         )
@@ -431,9 +432,13 @@ class LGPSTrainer:
 
         return model
 
-    def forward(self, batch, evaluation=False, model_override=None):
+    def forward(self, batch, evaluation=False, model_override=None, entity_mask=None):
         # Uneven validation shards must not issue DDP forward collectives.
         model = model_override or (self.raw_model if evaluation else self.model)
+
+        # Sample once so checkpoint recomputation uses the same entity mask.
+        if entity_mask is None and not evaluation and model.training and self.entity_masking:
+            entity_mask = sample_entity_mask(batch["players"], self.entity_masking)
 
         def call_model(ball):
             return model(
@@ -441,6 +446,7 @@ class LGPSTrainer:
                 batch["entity_teams"], batch["game_context"], batch.get("big_boosts"),
                 batch.get("small_boosts"),
                 return_aux=not evaluation and bool(self.aux_task_names),
+                entity_mask=entity_mask,
             )
 
         if (not evaluation and model_override is None and model.training
@@ -671,15 +677,47 @@ class LGPSTrainer:
         if state["model_config"] != self.raw_model.config.__dict__:
             raise ValueError("Resume checkpoint model config does not match this run")
 
-        if state["train_config"] != self.config.__dict__:
+        saved_config = dict(state["train_config"])
+        # The legacy flag sampled all configured entities, despite its name.
+        legacy_enabled = saved_config.pop("player_masking", False)
+        selection = saved_config.pop("entity_masking", "all" if legacy_enabled else ())
+        saved_masking = masking_entities(selection, self.model_config.model_entities)
+        if not saved_masking:
+            saved_config.pop("player_mask_probability", None)
+            saved_config.pop("player_mask_loss_weight", None)
+
+        current = dict(self.config.__dict__)
+        current.pop("entity_masking")
+        if saved_masking != self.entity_masking or saved_config != current:
             raise ValueError("Resume checkpoint train config does not match this run")
 
         if state["runtime_config"] != self.runtime_config.__dict__:
             raise ValueError("Resume checkpoint runtime config does not match this run")
 
-        self.raw_model.load_state_dict(state["model_state_dict"])
+        legacy_mask = "mask_embedding.weight" not in state["model_state_dict"]
+        context_mask_row = (
+            not legacy_mask
+            and state["model_state_dict"]["mask_embedding.weight"].shape[0]
+            > self.raw_model.mask_embedding.weight.shape[0]
+        )
+        load_lgps_weights(self.raw_model, state["model_state_dict"], include_aux=True)
 
         for optimizer, optimizer_state in zip(self.optimizers, state["optimizer_states"]):
+            # The mask table is last in the Adam parameter group. Older
+            # checkpoints may lack it or include the now-removed context row.
+            if legacy_mask:
+                for group, saved in zip(optimizer.param_groups, optimizer_state["param_groups"]):
+                    if group["params"][-1] is self.raw_model.mask_embedding.weight:
+                        saved["params"].append(len(saved["params"]))
+            elif context_mask_row:
+                for group, saved in zip(optimizer.param_groups, optimizer_state["param_groups"]):
+                    if group["params"][-1] is self.raw_model.mask_embedding.weight:
+                        parameter_id = saved["params"][-1]
+                        for key, value in list(optimizer_state["state"].get(parameter_id, {}).items()):
+                            if (torch.is_tensor(value) and value.ndim > 0
+                                    and value.shape[0] == 6):
+                                optimizer_state["state"][parameter_id][key] = value[:5]
+
             optimizer.load_state_dict(optimizer_state)
 
         for scheduler, scheduler_state in zip(self.schedulers, state["scheduler_states"]):
@@ -692,7 +730,6 @@ class LGPSTrainer:
         self.training_step = int(state["training_step"])
         self.global_examples_seen = int(state["global_examples_seen"])
         self.results.history = list(state["result_history"])
-        self.results.epoch_losses = list(state["epoch_losses"])
         self.results.final_metrics = dict(state["final_metrics"])
         self._restore_rng_state(state["rng_states"][self.context.rank])
         self.context.print(f"Resumed training from completed epoch {state['epoch']}")
@@ -943,17 +980,25 @@ class LGPSTrainer:
         return None
 
 def create_model(model_config, train_config):
-    return LGPSTransformer(
-        config=model_config,
-        aux_tasks=train_config.aux_tasks,
-    )
+    model = LGPSTransformer(config=model_config, aux_tasks=train_config.aux_tasks)
+    masked_entities = masking_entities(train_config.entity_masking, model.model_entities)
+    model.mask_embedding.requires_grad_(any(name != "context" for name in masked_entities))
+    return model
 
 
 def prepare_model(model_config, train_config, runtime_config, context):
     model = create_model(model_config, train_config).to(context.device)
 
-    if runtime_config.compile_mode is not None:
-        compile_options = {'backend': 'tpu'} if context.device.type == 'tpu' else {}
+    compile_options = {'backend': 'tpu'} if context.device.type == 'tpu' else {}
+    if train_config.block_compilation:
+        # Keep module names and checkpoint keys unchanged. Compile only the
+        # blocks, using the configured compiler mode if one was supplied.
+        for block in model.blocks:
+            block.forward = torch.compile(
+                block.forward, mode=runtime_config.compile_mode,
+                dynamic=False, fullgraph=True, **compile_options,
+            )
+    elif runtime_config.compile_mode is not None:
         model = torch.compile(model, mode=runtime_config.compile_mode, dynamic=False, **compile_options)
 
     if context.is_distributed:
@@ -1019,6 +1064,7 @@ def ddp_worker(rank, world_size, model_config, train_config, runtime_config, mas
         f"Runtime: rank={context.rank} local_rank={context.local_rank} "
         f"device={context.device} current_device={current_device} "
         f"distributed={context.is_distributed} world_size={context.world_size}",
+        flush=True,
     )
 
     try:

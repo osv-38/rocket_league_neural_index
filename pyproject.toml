@@ -14,11 +14,11 @@ dynamic = ["dependencies"]
 tpu = []
 
 [tool.setuptools]
-packages = ["lgps", "reference_environment", "xg"]
-py-modules = ["calculate_rlni", "shared"]
+packages = ["lgps", "rlni"]
+py-modules = ["shared"]
 
 [tool.setuptools.package-data]
-reference_environment = ["collision_meshes/soccar/*.cmf"]
+rlni = ["Cargo.toml", "Cargo.lock", "src/*.rs"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

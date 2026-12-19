@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from shared import BALL_FEATURES, PLAYER_FEATURES, PLAYER_SLOTS
+from shared import BALL_FEATURES, PLAYER_FEATURES, PLAYER_SLOTS, SOURCE_HZ, valid_sample_steps
 
 
 def _masked_mean(values, valid):
@@ -107,13 +107,27 @@ def _future_rows(frame, indices, future_frames, sample_rate):
     replay = frame['replay_id'].to_numpy()
     stint_column = 'stint_id' if 'stint_id' in frame.columns else '_window_id'
     stint = frame[stint_column].to_numpy()
-    times = frame['_source_time'].to_numpy().astype(np.float64, copy=False)
+    # The hinged grid preserves exact sample offsets despite 30 Hz rounding.
+    # Older prepared datasets have only physical timestamps.
+    grid = '_sample_tick' in frame or 'frame_number' in frame
+    if '_sample_tick' in frame:
+        times = frame['_sample_tick'].to_numpy()
+    elif 'frame_number' in frame:
+        steps = np.diff(frame['frame_number'].to_numpy().astype(np.int64))
+        # Legacy files have no grid index. Count both valid rounded steps as one.
+        increments = np.where(valid_sample_steps(steps, sample_rate), 1,
+                              np.maximum(2, np.rint(steps * sample_rate / SOURCE_HZ)))
+        times = np.r_[0, np.cumsum(increments)]
+    else:
+        times = frame['_source_time'].to_numpy().astype(np.float64, copy=False)
     boundaries = np.r_[0, np.flatnonzero(
         (replay[1:] != replay[:-1]) | (stint[1:] != stint[:-1])
     ) + 1, frame.height]
     group_ids = np.repeat(np.arange(boundaries.size - 1), np.diff(boundaries))
     future = np.full((len(indices), len(future_frames)), -1, dtype=np.int64)
-    offsets = np.asarray(future_frames, dtype=np.float64) / float(sample_rate)
+    offsets = np.asarray(future_frames, dtype=np.float64)
+    if not grid:
+        offsets = offsets / float(sample_rate)
     selected_groups = group_ids[indices]
 
     for group_id in np.unique(selected_groups):
@@ -123,9 +137,14 @@ def _future_rows(frame, indices, future_frames, sample_rate):
         group_times = times[start:stop]
         targets = times[rows, None] + offsets[None, :]
         positions = np.searchsorted(group_times, targets, side='left')
-        in_range = positions < group_times.size
-        safe_positions = np.minimum(positions, max(group_times.size - 1, 0))
-        matched = in_range & (np.abs(group_times[safe_positions] - targets) <= 0.5 / sample_rate)
+        safe_positions = np.minimum(positions, group_times.size - 1)
+        if grid:
+            matched = group_times[safe_positions] == targets
+        else:
+            previous = np.maximum(positions - 1, 0)
+            earlier = np.abs(group_times[previous] - targets) < np.abs(group_times[safe_positions] - targets)
+            safe_positions = np.where(earlier, previous, safe_positions)
+            matched = np.abs(group_times[safe_positions] - targets) <= 0.5 / sample_rate
         future[output_rows] = np.where(matched, start + safe_positions, -1)
 
     return future
@@ -194,7 +213,8 @@ def build_aux_targets(frame, indices, aux_tasks, sample_rate):
                     nearest = np.where(choose_previous, previous, safe)
                     event_rows = rows[nearest]
                     slots = next_slot[group_rows]
-                    invalid = (np.abs(source_time[event_rows] - targets) <= 0.5 / sample_rate)
+                    half_step = np.ceil(SOURCE_HZ / sample_rate) / (2 * SOURCE_HZ)
+                    invalid = (np.abs(source_time[event_rows] - targets) <= half_step)
                     invalid &= ~active[event_rows, slots]
                     next_slot[group_rows[invalid]] = -1
                     next_seconds[group_rows[invalid]] = np.nan
@@ -301,8 +321,6 @@ class LGPSBallStateAux(nn.Module):
     def decode(predicted):
         from .dataset import LGPSScaler
 
-        # The regression head uses scaled physical units; restore replay
-        # units and place its quaternion back on the unit sphere.
         state = predicted.float() * LGPSScaler.BALL_SCALE.to(predicted.device)
         state[..., 9:13] = F.normalize(state[..., 9:13], dim=-1)
         return state

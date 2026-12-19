@@ -3,7 +3,6 @@ import numpy as np
 import torch
 
 DEFAULT_HORIZON_MAX = 30.0
-OPEN_HORIZON_BUCKET_SECONDS = DEFAULT_HORIZON_MAX
 
 def _horizon_steps(horizon_max):
     if not math.isfinite(horizon_max) or horizon_max < 1:

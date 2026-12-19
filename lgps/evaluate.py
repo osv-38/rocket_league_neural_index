@@ -11,37 +11,67 @@ from pathlib import Path
 from dataclasses import fields, is_dataclass
 from sklearn.metrics import average_precision_score, precision_recall_curve, roc_auc_score, roc_curve
 from .targets import collapse_probabilities, open_horizon
+from .model import sample_entity_mask
 
 plt.switch_backend("Agg")
 
 @torch.inference_mode()
 def evaluate_model(trainer, epoch, loader, label, store_predictions):
     trainer.model.eval()
-    metrics = LGPSClassificationMetrics(
-        trainer.device, trainer.model_config.targets_per_team,
-        store_predictions=store_predictions,
-        horizon_seconds=trainer.model_config.horizon_seconds,
-        two_way_prediction=trainer.model_config.two_way_prediction,
-    )
+
+    def new_metrics():
+        return LGPSClassificationMetrics(
+            trainer.device, trainer.model_config.targets_per_team,
+            store_predictions=store_predictions,
+            horizon_seconds=trainer.model_config.horizon_seconds,
+            two_way_prediction=trainer.model_config.two_way_prediction,
+        )
+
+    metrics = new_metrics()
+    masked = None
+    if label == "validation" and trainer.entity_masking:
+        # Repeat the same draws each epoch without advancing the training RNG.
+        masked = new_metrics()
+        generator = torch.Generator(device=trainer.device)
+        generator.manual_seed(trainer.config.seed + trainer.context.rank)
+
+    def score(batch, accumulator, entity_mask=None):
+        with torch.autocast(
+            device_type=trainer.device.type, dtype=trainer.autocast_dtype,
+            enabled=trainer.amp_enabled,
+        ):
+            logits = trainer.forward(batch, evaluation=True, entity_mask=entity_mask)
+            loss = -(batch["temporal_targets"] * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+
+        accumulator.update(loss, logits, batch["collapsed_targets"])
+
     start_time = time.perf_counter()
     trainer.context.print(f"Epoch {epoch}/{trainer.config.epochs} | {label} started")
 
     for batch_index, batch in enumerate(loader, start=1):
         batch = {key: value.to(trainer.device, non_blocking=True) for key, value in batch.items()}
 
-        with torch.autocast(
-            device_type=trainer.device.type, dtype=trainer.autocast_dtype,
-            enabled=trainer.amp_enabled,
-        ):
-            logits = trainer.forward(batch, evaluation=True)
-            loss = -(batch["temporal_targets"] * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
+        score(batch, metrics)
 
-        metrics.update(loss, logits, batch["collapsed_targets"])
+        if masked is not None:
+            entity_mask = sample_entity_mask(batch["players"], trainer.entity_masking, generator=generator)
+            score(batch, masked, entity_mask)
 
         if trainer.context.is_main and batch_index % trainer.config.log_interval == 0:
             print(f"Epoch {epoch}/{trainer.config.epochs} | {label} batch {batch_index:,}")
 
     result = metrics.compute()
+    if masked is not None:
+        values = masked.compute()
+        values.pop("examples")
+        if store_predictions:
+            # All ranks gather. Only rank zero computes and reports the curves' scalar scores.
+            probabilities, targets = masked.arrays()
+            if trainer.context.is_main:
+                values.update(LGPSResults.prediction_metrics(probabilities, targets))
+
+        result.update({f"{name}_masked": value for name, value in values.items()})
+
     elapsed = time.perf_counter() - start_time
     examples = result.pop("examples")
     rate = examples / elapsed if elapsed > 0 else 0.0
@@ -413,7 +443,6 @@ class LGPSResults:
     def __init__(self, output_dir):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.epoch_losses = []
         self.history = []
         self.final_metrics = {}
 
@@ -494,6 +523,34 @@ class LGPSResults:
 
         return float(calibration_error)
 
+    @property
+    def epoch_losses(self):
+        return [row["validation_loss"] for row in self.history if row.get("validation_loss") is not None]
+
+    def _write_epoch_losses(self):
+        epochs = [row["epoch"] for row in self.history if row.get("validation_loss") is not None]
+        if not epochs:
+            return
+
+        figure, axis = plt.subplots(figsize=(10, 6))
+        axis.plot(
+            epochs,
+            self.epoch_losses,
+            color="#333333",
+            linewidth=1.8,
+            marker="o",
+        )
+        axis.set(
+            title="LGPS Validation Loss by Epoch",
+            xlabel="Epoch",
+            ylabel="Validation Loss",
+            xticks=epochs,
+        )
+        axis.grid(alpha=0.2)
+        figure.tight_layout()
+        figure.savefig(self.output_dir / "epoch_losses.png", dpi=120)
+        plt.close(figure)
+
     def _write_plots(self, probabilities, targets):
         if probabilities.size == 0:
             return
@@ -501,24 +558,7 @@ class LGPSResults:
         names = self.CLASS_NAMES
         colors = ("#188cff", "#ff8c18", "#777777")
 
-        figure, axis = plt.subplots(figsize=(10, 6))
-        axis.plot(
-            range(1, len(self.epoch_losses) + 1),
-            self.epoch_losses,
-            color="#333333",
-            linewidth=1.8,
-            marker="o",
-        )
-        axis.set(
-            title="LGPS Training Loss by Epoch",
-            xlabel="Epoch",
-            ylabel="Combined training loss",
-        )
-        axis.grid(alpha=0.2)
-        figure.tight_layout()
-        figure.savefig(self.output_dir / "epoch_losses.png", dpi=120)
-        plt.close(figure)
-
+        self._write_epoch_losses()
         figure, axis = plt.subplots(figsize=(10, 6))
 
         for index, (name, color) in enumerate(zip(names, colors)):
@@ -605,43 +645,34 @@ class LGPSResults:
         precision, recall, _ = precision_recall_curve(labels, scores)
         return precision, recall
 
-    def update(self, epoch, train_metrics, evaluation_metrics, probabilities, targets, label="validation"):
-        if train_metrics is not None:
-            self.epoch_losses.append(
-                float(train_metrics["loss"])
-            )
+    @classmethod
+    def prediction_metrics(cls, probabilities, targets, *, calibration=True):
+        metrics = {}
+        if calibration:
+            metrics["calibration_error"] = cls._calibration_error(probabilities, targets)
 
+        for index, name in enumerate(cls.CLASS_NAMES):
+            labels = (targets == index).astype(np.int32)
+            scores = probabilities[:, index]
+            metrics[f"{name}_roc_auc"] = cls._safe_auc(roc_auc_score, labels, scores)
+            metrics[f"{name}_pr_auc"] = cls._safe_auc(average_precision_score, labels, scores)
+
+        for metric in ("roc_auc", "pr_auc"):
+            values = [metrics[f"{name}_{metric}"] for name in cls.CLASS_NAMES]
+            valid = [value for value in values if value is not None]
+            metrics[f"macro_{metric}"] = float(np.nanmean(valid)) if valid else None
+
+        return metrics
+
+    def update(self, epoch, train_metrics, evaluation_metrics, probabilities, targets, label="validation"):
         metrics = {
             "epoch": int(epoch),
             **({f"train_{key}": value for key, value in train_metrics.items()} if train_metrics is not None else {}),
             **{f"{label}_{key}": value for key, value in evaluation_metrics.items()},
         }
 
-        if label == "validation":
-            metrics["validation_calibration_error"] = self._calibration_error(
-                probabilities, targets,
-            )
-
-        for index, name in enumerate(self.CLASS_NAMES):
-            labels = (targets == index).astype(np.int32)
-            scores = probabilities[:, index]
-            metrics[f"{label}_{name}_roc_auc"] = self._safe_auc(roc_auc_score, labels, scores)
-            metrics[f"{label}_{name}_pr_auc"] = self._safe_auc(average_precision_score, labels, scores)
-
-        metrics[f"{label}_macro_roc_auc"] = float(
-            np.nanmean([
-                metrics[f"{label}_{name}_roc_auc"]
-                for name in self.CLASS_NAMES
-                if metrics[f"{label}_{name}_roc_auc"] is not None
-            ])
-        ) if any(metrics[f"{label}_{name}_roc_auc"] is not None for name in self.CLASS_NAMES) else None
-        metrics[f"{label}_macro_pr_auc"] = float(
-            np.nanmean([
-                metrics[f"{label}_{name}_pr_auc"]
-                for name in self.CLASS_NAMES
-                if metrics[f"{label}_{name}_pr_auc"] is not None
-            ])
-        ) if any(metrics[f"{label}_{name}_pr_auc"] is not None for name in self.CLASS_NAMES) else None
+        scores = self.prediction_metrics(probabilities, targets, calibration=label == "validation")
+        metrics.update({f"{label}_{name}": value for name, value in scores.items()})
 
         self.history.append(metrics)
         self.final_metrics = metrics

@@ -33,6 +33,7 @@ from shared import (
     PLAYER_SLOTS,
     SMALL_BOOST_COLUMNS,
     normalize_model_entities,
+    SOURCE_HZ,
 )
 from .targets import build_frame_batch
 from .aux_tasks import (
@@ -52,10 +53,9 @@ BOOST_POSITIONS = np.asarray([
 BOOST_PAD_Z = np.r_[np.full(6, 73.0), np.full(28, 70.0)].astype(np.float32)
 
 TARGET_SAMPLE_RATE = 10.0
-SOURCE_HZ = 30.0
 RECORD_BATCH_ROWS = 65_536
 WRITE_BATCH_ROWS = 1_048_576
-PREPARED_CACHE_VERSION = 15
+PREPARED_CACHE_VERSION = 17
 EVENT_FLAG_COLUMNS = ('kickoff_in_progress', 'goal_in_progress')
 
 OUTPUT_COLUMNS = (
@@ -63,6 +63,8 @@ OUTPUT_COLUMNS = (
     'frame_number',
     'stint_id',
     '_source_time',
+    '_sample_tick',
+    '_sample_rate',
     '_stint_ends_with_goal',
     'time_until_next_goal',
     *GOAL_LABEL_COLUMNS,
@@ -89,15 +91,113 @@ PLAYER_CORE_FEATURES = (
     'ang_vel_x', 'ang_vel_y', 'ang_vel_z', 'rot_x', 'rot_y', 'rot_z', 'rot_w',
 )
 
+def _indexed_replay_paths(root: Path, exclude_paths=()):
+    index_path = Path(__file__).resolve().parent / 'replay_index.json'
+
+    if not index_path.is_file():
+        return None
+
+    try:
+        entries = json.loads(index_path.read_text(encoding='utf-8')).get(root.name)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+    if not entries:
+        return None
+
+    root_resolved = root.resolve()
+    excluded_relatives = set()
+
+    for excluded in exclude_paths:
+        resolved = Path(excluded).resolve()
+
+        if resolved == root_resolved:
+            return ()
+
+        if resolved.is_relative_to(root_resolved):
+            excluded_relatives.add(resolved.relative_to(root_resolved))
+
+    def is_excluded(relative):
+        return any(relative == excluded or excluded in relative.parents
+                   for excluded in excluded_relatives)
+
+    paths = [root / relative for relative in entries
+             if not is_excluded(Path(relative))]
+
+    # Check one file so an unrelated root with the same folder name falls back
+    # to scanning instead of trusting stale paths.
+    if paths and paths[0].is_file():
+        return tuple(paths)
+
+    return None
+
+
+def candidate_replay_paths(root: Path, exclude_paths=()):
+    # Collect Parquet files without resolving every nested path against the
+    # mounted filesystem; that is prohibitively slow on remote dataset mounts.
+    root = Path(root)
+
+    if root.is_file():
+        return (root,) if root.suffix.lower() in ('.parquet', '.tar') else ()
+
+    if not root.is_dir():
+        return ()
+
+    indexed = _indexed_replay_paths(root, exclude_paths)
+
+    if indexed is not None:
+        return indexed
+
+    root_resolved = root.resolve()
+    excluded_relatives = set()
+
+    for excluded in exclude_paths:
+        resolved = Path(excluded).resolve()
+
+        if resolved == root_resolved:
+            return ()
+
+        if resolved.is_relative_to(root_resolved):
+            excluded_relatives.add(resolved.relative_to(root_resolved))
+
+    def is_excluded(relative):
+        return any(relative == excluded or excluded in relative.parents
+                   for excluded in excluded_relatives)
+
+    paths = []
+
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        directory_path = Path(directory)
+        relative_directory = directory_path.relative_to(root)
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not is_excluded(relative_directory / name)
+        )
+
+        for filename in filenames:
+            if os.path.splitext(filename)[1].lower() not in ('.parquet', '.tar'):
+                continue
+
+            relative = relative_directory / filename
+
+            if is_excluded(relative):
+                continue
+
+            candidate = directory_path / filename
+
+            if candidate.is_file():
+                paths.append(candidate)
+
+    paths.sort()
+    return tuple(paths)
+
+
 def iter_parquets(root: Path):
     # Iterate through Parquet files and archive members one at a time.
     root = Path(root)
 
-    if root.is_file():
-        paths = (root,)
-    elif root.is_dir():
-        paths = tuple(sorted(path for path in root.rglob('*') if path.is_file()
-                             and path.suffix.lower() in ('.parquet', '.tar')))
+    if root.is_file() or root.is_dir():
+        paths = candidate_replay_paths(root)
     else:
         raise FileNotFoundError(f'LGPS source does not exist: {root}')
 
@@ -170,9 +270,6 @@ def selected_source_columns(available):
     control_aliases = {
         'throttle': ('throttle', 'control_throttle', 'input_throttle'),
         'steer': ('steer', 'control_steer', 'input_steer'),
-        'pitch': ('pitch', 'control_pitch', 'input_pitch', 'pitch_input', 'controls_pitch'),
-        'yaw': ('yaw', 'control_yaw', 'input_yaw', 'yaw_input', 'controls_yaw'),
-        'roll': ('roll', 'control_roll', 'input_roll', 'roll_input', 'controls_roll'),
         'boost': ('is_boosting', 'control_boost', 'input_boost', 'boost_input', 'boost'),
         'handbrake': ('handbrake', 'control_handbrake', 'input_handbrake'),
     }
@@ -253,6 +350,20 @@ def numeric(frame, column, default=0.0):
     # Writable Arrow conversion plus copy=False avoids a second allocation for
     # the common Float32 case while preserving the writable-array contract.
     return series.to_numpy(writable=True).astype(np.float32, copy=False)
+
+
+def overtime_flags(frame, active, stints, goal_row):
+    # The ball can stay in play at 0:00, even with the score tied.
+    # Detect the restart before sampling so the kickoff cannot be skipped.
+    kickoff = active & (numeric(frame, 'kickoff_in_progress') > 0)
+    starts = kickoff & ~np.r_[False, kickoff[:-1]]
+    # Older replays without kickoff tags still record the break between stints.
+    untagged = ~np.maximum.accumulate(kickoff)
+    starts[1:] |= untagged[1:] & active[1:] & ~active[:-1] & (stints[1:] != stints[:-1])
+
+    tied = numeric(frame, 'blue_team_score', np.nan) == numeric(frame, 'orange_team_score', np.nan)
+    expired = numeric(frame, 'frame_seconds_elapsed') >= 300.0
+    return np.maximum.accumulate(starts & expired & tied & ~goal_row)
 
 
 def first_event_rows(event_ids):
@@ -644,6 +755,19 @@ def randomize_prepared_replay(frame):
     return transformed.select(columns)
 
 
+def prepared_sample_rate(frame, requested=None):
+    """Read the stored cadence when available. Only raw frames can be resampled."""
+    if frame.is_empty() or '_sample_rate' not in frame:
+        return requested
+    rates = frame['_sample_rate'].unique().to_list()
+    if len(rates) != 1 or rates[0] is None or not 0 < rates[0] <= SOURCE_HZ:
+        raise ValueError('Expected one valid prepared sample rate')
+    if requested is not None and not np.isclose(rates[0], requested, rtol=1e-7, atol=0):
+        raise ValueError(f'Prepared replay is {rates[0]:g} Hz, requested {requested:g} Hz. '
+                         'Supply raw frames to change the sample rate.')
+    return rates[0]
+
+
 def prepare_replay(
     frame,
     random_augmentation=False,
@@ -717,7 +841,13 @@ def prepare_replay(
         stint_ends_with_goal.fill(False)
         has_goal.fill(False)
 
+    active = frame['frame_is_active'].cast(pl.Boolean, strict=False).fill_null(False).to_numpy()
+    ball_state = np.column_stack([
+        numeric(frame, name, np.nan) for name in BALL_FEATURES
+    ])
+    ball_valid = np.isfinite(ball_state).all(axis=1)
     frame = frame.with_columns([
+        pl.Series('is_overtime', overtime_flags(frame, active, stints, goal_row), dtype=pl.Float32),
         pl.Series('_source_time', source_time), pl.Series('stint_id', stints),
         pl.Series('_stint_ends_with_goal', stint_ends_with_goal),
         pl.Series('time_until_next_goal', goal_time - source_time),
@@ -725,27 +855,30 @@ def prepare_replay(
         pl.Series('orange_goal_next', has_goal & (goal_team == 1)),
         pl.Series('_goal_row', goal_row),
     ])
-    active = frame['frame_is_active'].cast(pl.Boolean, strict=False).fill_null(False).to_numpy()
-    keep = active if keep_all_active else active & valid_strength & ~goal_row
+    keep = active if keep_all_active else active & valid_strength & ball_valid & ~goal_row
     eligible_rows = np.flatnonzero(keep)
     last_eligible = np.full(first_goal.shape, -1, dtype=np.int64)
     np.maximum.at(last_eligible, stint_group[eligible_rows], eligible_rows)
     anchors = np.where(first_goal < frame.height, first_goal - 1, last_eligible)
     sample = np.zeros(frame.height, dtype=bool)
+    # Keep the exact grid index so a dropped row cannot masquerade as a
+    # legitimate long step on fractional grids. Ticks increase toward the anchor.
+    sample_ticks = np.zeros(frame.height, dtype=np.int64)
 
     if keep_all_active:
         if not inference:
             raise ValueError('keep_all_active requires inference')
         sample = active
+        sample_ticks = frame_numbers
     elif eligible_rows.size:
         frame_offsets = frame_numbers[anchors[stint_group[eligible_rows]]] - frame_numbers[eligible_rows]
         nearest_sample_tick = np.rint(frame_offsets * target_sample_rate / SOURCE_HZ)
         sampled_frame_offsets = np.rint(
             nearest_sample_tick * SOURCE_HZ / target_sample_rate
         ).astype(np.int64)
-        sampled_rows = eligible_rows[
-            (frame_offsets >= 0) & (frame_offsets == sampled_frame_offsets)
-        ]
+        on_grid = (frame_offsets >= 0) & (frame_offsets == sampled_frame_offsets)
+        sampled_rows = eligible_rows[on_grid]
+        sample_ticks[sampled_rows] = -nearest_sample_tick[on_grid].astype(np.int64)
         sample[sampled_rows] = True
 
     if frame.is_empty():
@@ -762,9 +895,10 @@ def prepare_replay(
         augmentation = np.zeros(frame.height, dtype=bool)
 
     updates = [
+        pl.Series('_sample_tick', sample_ticks),
+        pl.lit(SOURCE_HZ if keep_all_active else float(target_sample_rate)).alias('_sample_rate'),
         pl.col('frame_seconds_elapsed').cast(pl.Float32).alias('seconds_elapsed'),
         (300.0 - pl.col('frame_seconds_elapsed').cast(pl.Float32)).clip(lower_bound=0.0).alias('game_seconds_remaining'),
-        (pl.col('frame_seconds_elapsed').cast(pl.Float32) >= 300.0).cast(pl.Float32).alias('is_overtime'),
         pl.col('blue_team_score').cast(pl.Float32).alias('blue_score'),
         pl.col('orange_team_score').cast(pl.Float32).alias('orange_score'),
         *(pl.lit(value, dtype=pl.Float32).alias(f'blue_goal_{feature}')
@@ -886,20 +1020,6 @@ class LGPSScaler:
     @classmethod
     def geometry(cls, values):
         return cls._scale(values, cls.GEOMETRY_SCALE)
-
-def _numeric(frame: pl.DataFrame, column: str, default: float = 0.0) -> np.ndarray:
-    if column not in frame.columns:
-        return np.full(frame.height, default, dtype=np.float32)
-
-    values = frame.get_column(column)
-
-    if values.null_count():
-        if math.isnan(default):
-            values = values.cast(pl.Float32, strict=False)
-
-        values = values.fill_null(default)
-
-    return values.to_numpy().astype(np.float32, copy=False)
 
 def player_feature_columns(slots):
     return tuple(f"player_{slot}_{feature}" for slot in slots if slot is not None for feature in PLAYER_FEATURES)
@@ -1167,6 +1287,7 @@ class LGPSBatchBuilder:
         return indices[valid]
 
     def build(self, frame, indices=None, include_aux=False, *, already_filtered=False):
+        prepared_sample_rate(frame, self.sample_rate)
         indices = range(frame.height) if indices is None else indices
 
         if not already_filtered:
@@ -1198,26 +1319,14 @@ class LGPSReplaySource:
                  train_split=0.9, val_split=0.0, exclude_paths=()):
         self.model_entities = normalize_model_entities(model_entities)
         path = Path(path)
-        excluded_paths = tuple(Path(excluded).resolve() for excluded in exclude_paths)
-
-        def is_excluded(candidate):
-            resolved = Path(candidate).resolve()
-            return any(resolved.is_relative_to(excluded) for excluded in excluded_paths)
-
         self._prepared_input = None
 
         if (not math.isfinite(train_split) or not math.isfinite(val_split)
                 or train_split < 0 or val_split < 0 or train_split + val_split > 1):
             raise ValueError('train_split and val_split must be non-negative and sum to at most one')
 
-        if path.is_file():
-            candidates = (path,) if path.suffix.lower() in ('.parquet', '.tar') else ()
-        elif path.is_dir():
-            candidates = tuple(sorted(
-                candidate for candidate in path.rglob('*')
-                if candidate.is_file() and candidate.suffix.lower() in ('.parquet', '.tar')
-                and not is_excluded(candidate)
-            ))
+        if path.exists():
+            candidates = candidate_replay_paths(path, exclude_paths)
         else:
             raise FileNotFoundError(f'LGPS input path does not exist: {path}')
 
@@ -1249,7 +1358,7 @@ class LGPSReplaySource:
             # in temp storage, keyed by the input path so separate sources do
             # not collide.
             cache_root = Path(os.environ.get('LGPS_CACHE_DIR', Path(tempfile.gettempdir()) / 'lgps_cache'))
-            cache_key = hashlib.blake2b(str(path.resolve()).encode('utf-8'), digest_size=12).hexdigest()
+            cache_key = hashlib.blake2b(os.path.abspath(str(path)).encode('utf-8'), digest_size=12).hexdigest()
             self.cache_dir = cache_root / cache_key
             self.paths = self.raw_paths
             self.read_columns = {}
@@ -1286,7 +1395,7 @@ class LGPSReplaySource:
         source_path = Path(source_path)
         stat = source_path.stat()
         identity = '\0'.join((
-            str(source_path.resolve()), str(stat.st_size), str(stat.st_mtime_ns),
+            os.path.abspath(str(source_path)), str(stat.st_size), str(stat.st_mtime_ns),
             str(source_name), str(replay_id), str(self.sample_rate),
             str(PREPARED_CACHE_VERSION),
         ))
@@ -1296,7 +1405,7 @@ class LGPSReplaySource:
     def replay_manifest_path(self, source_path):
         source_path = Path(source_path)
         stat = source_path.stat()
-        identity = '\0'.join((str(source_path.resolve()), str(stat.st_size),
+        identity = '\0'.join((os.path.abspath(str(source_path)), str(stat.st_size),
                               str(stat.st_mtime_ns), str(PREPARED_CACHE_VERSION),
                               str(self.sample_rate)))
         key = hashlib.blake2b(identity.encode('utf-8'), digest_size=20).hexdigest()
@@ -1375,7 +1484,10 @@ class LGPSReplaySource:
             )
 
         optional = tuple(column for column in (
+            "frame_number",
             "_source_time",
+            "_sample_tick",
+            "_sample_rate",
             "_stint_ends_with_goal",
             "_next_touch_slot",
             "_next_touch_seconds",
@@ -1932,14 +2044,14 @@ class LGPSDataset:
         return max(settings.future_frames, default=0) if settings is not None else 0
 
     def train_loader(self):
-        return self.loader(self.runtime_config.per_gpu_batch_size or self.train_config.batch_size, "train")
+        return self.loader(self.train_config.batch_size, "train")
 
     def validation_loader(self):
-        batch_size = self.runtime_config.per_gpu_batch_size or self.train_config.batch_size
+        batch_size = self.train_config.batch_size
         return self.loader(min(self.train_config.validation_batch_size, batch_size), "validation")
 
     def test_loader(self):
-        batch_size = self.runtime_config.per_gpu_batch_size or self.train_config.batch_size
+        batch_size = self.train_config.batch_size
         return self.loader(min(self.train_config.validation_batch_size, batch_size), "test")
 
 def _source_parquet_specs(source):
@@ -2258,15 +2370,8 @@ def source_is_raw(path, candidates=None):
 
     if candidates is not None:
         paths = tuple(candidates)
-    elif path.is_file():
-        paths = (path,)
-    elif path.is_dir():
-        paths = tuple(sorted(
-            candidate for candidate in path.rglob('*')
-            if candidate.is_file() and candidate.suffix.lower() in ('.parquet', '.tar')
-        ))
     else:
-        paths = ()
+        paths = candidate_replay_paths(path)
 
     if not paths:
         return False
@@ -2293,7 +2398,7 @@ def cleanup_training_cache(train_config):
 
         if source_is_raw(path):
             cache_root = Path(os.environ.get('LGPS_CACHE_DIR', Path(tempfile.gettempdir()) / 'lgps_cache'))
-            cache_key = hashlib.blake2b(str(path.resolve()).encode('utf-8'), digest_size=12).hexdigest()
+            cache_key = hashlib.blake2b(os.path.abspath(str(path)).encode('utf-8'), digest_size=12).hexdigest()
             cache_dirs.add(cache_root / cache_key)
 
     for cache_dir in cache_dirs:

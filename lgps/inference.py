@@ -23,12 +23,11 @@ from shared import (
 )
 from .targets import output_count
 from .config import DEFAULT_MODEL_CONFIG, OUTPUT_DIR as LGPS_OUTPUT_DIR
-from .dataset import SOURCE_HZ
+from .dataset import SOURCE_HZ, prepared_sample_rate
 
 ROOT = Path(__file__).resolve().parents[1]
 
 LGPS_INPUT_PATH = Path(LGPS_INPUT_DIR)
-LGPS_OUTPUT_PATH = Path(LGPS_OUTPUT_DIR)
 
 if not LGPS_INPUT_PATH.is_absolute():
     LGPS_INPUT_PATH = ROOT / LGPS_INPUT_PATH
@@ -347,7 +346,50 @@ def _native_lgps_logits(model, tensors, start, end, precision):
         return model(**feed).cpu().numpy()
 
 
-def predict_lgps_probabilities(frame, model, *, batch_size=512):
+def _validate_entity_mask(entity_mask, count, device):
+    import torch
+
+    # One row per prepared frame, in canonical order regardless of model subset.
+    mask = torch.as_tensor(entity_mask, device=device)
+    if mask.dtype != torch.bool or mask.shape != (count, 44):
+        raise ValueError(f"entity_masking must be boolean with shape ({count}, 44)")
+
+    return mask
+
+
+def _entity_mask(players, model_entities, entity_masking, generator):
+    from .model import ENTITY_MASK_SLICES, masking_entities, sample_entity_mask
+    import torch
+
+    if entity_masking is None or (
+        isinstance(entity_masking, (list, tuple)) and not entity_masking
+    ):
+        return
+
+    if isinstance(entity_masking, str) or (
+        isinstance(entity_masking, (list, tuple))
+        and all(isinstance(x, str) for x in entity_masking)
+    ):
+        if generator is not None:
+            return sample_entity_mask(
+                players, entity_masking, model_entities, generator=generator,
+            )
+
+        mask = torch.zeros(len(players), 44, device=players.device, dtype=torch.bool)
+        for name in masking_entities(entity_masking, model_entities):
+            mask[:, ENTITY_MASK_SLICES[name]] = True
+        return mask
+
+    return _validate_entity_mask(entity_masking, len(players), players.device)
+
+
+def predict_lgps_probabilities(frame, model, *, batch_size=512, entity_masking=None,
+                               generator=None):
+    """Mask native LGPS entities with group names, boolean rows, or sampled masks.
+
+    Group names and boolean rows apply a fixed mask. Pass a generator with group names
+    to sample training-style random masks instead.
+    """
     import torch
 
     if batch_size < 1:
@@ -358,6 +400,10 @@ def predict_lgps_probabilities(frame, model, *, batch_size=512):
     device = next(model.parameters()).device
     values = _model_inputs(frame, _native_lgps_inputs(model), model.model_entities)
     tensors = {name: torch.from_numpy(value).to(device) for name, value in values.items()}
+    mask = _entity_mask(tensors['players'], model.model_entities, entity_masking, generator)
+    if mask is not None:
+        tensors['entity_mask'] = mask
+
     logits = np.concatenate([_native_lgps_logits(model, tensors, start, start + batch_size, 'fp32')
                              for start in range(0, frame.height, batch_size)])
     config = model.config
@@ -368,7 +414,12 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
                output_dir: str | Path = OUTPUT_DIR, batch_size: int | None = None,
                threads: int | None = None, device: str = "cpu",
                precision: str = "fp32", sample_rate: float | None = None,
-               fix_context: bool = False) -> list[Path]:
+               entity_masking=None, generator=None) -> list[Path]:
+    """Mask LGPS entities with group names, boolean rows, a callback, or sampled masks.
+
+    Group names and boolean rows apply a fixed mask. Pass a generator with group names
+    to sample training-style random masks instead.
+    """
     path = Path(path)
     path = path.expanduser().resolve()
     model_path = Path(model_path).expanduser().resolve()
@@ -384,12 +435,14 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
 
     torchscript = model_path.name.endswith(".torchscript.pt")
     native = model_path.suffix.lower() == '.pt' and not torchscript
+    if isinstance(entity_masking, (list, tuple)) and not entity_masking:
+        entity_masking = None
+
     output_metadata = {}
     if precision not in ("fp32", "fp16"):
         raise ValueError("precision must be fp32 or fp16")
 
     config = None
-    has_context_token = None
 
     if native:
         import torch
@@ -413,10 +466,7 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
             'horizon_seconds': config.horizon_seconds,
             'two_way_prediction': config.two_way_prediction,
         }
-        entities = set(model.model_entities)
         output_metadata['model_entities'] = model.model_entities
-        has_context_token = "context" in entities
-        output_metadata["has_context_token"] = has_context_token
         names = _native_lgps_inputs(model)
     elif torchscript:
         import torch
@@ -461,11 +511,16 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
         }
         names = tuple(value.name for value in session.get_inputs())
 
-    if not set(names).issubset(INPUT_NAMES):
+    accepts_mask = "entity_mask" in names
+    if not native and not accepts_mask and entity_masking is not None:
+        raise ValueError("Re-export this LGPS model to enable entity_masking")
+
+    if not set(names).issubset((*INPUT_NAMES, "entity_mask")):
         raise ValueError(f"Unsupported LGPS model inputs: {names}")
 
-    fallback_rate = DEFAULT_MODEL_CONFIG.sample_rate if sample_rate is None else sample_rate
-    sample_rate = output_metadata.get('sample_rate', fallback_rate)
+    requested_rate = sample_rate
+    if sample_rate is None:
+        sample_rate = output_metadata.get('sample_rate', DEFAULT_MODEL_CONFIG.sample_rate)
     if not np.isfinite(sample_rate) or not 0 < sample_rate <= SOURCE_HZ:
         raise ValueError(f'sample_rate must lie in (0, {SOURCE_HZ:g}]')
 
@@ -474,29 +529,36 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
     if batch_size < 1:
         raise ValueError('batch_size must be positive')
 
-    if has_context_token is None:
-        has_context_token = bool(output_metadata.get("has_context_token", "game_context" in names))
-
     outputs = []
 
     for source in _input_paths(path, output_dir):
         frame = _prepare_if_needed(_read_frame(source), sample_rate=sample_rate)
+        prepared_sample_rate(frame, requested_rate)
 
         if frame.is_empty():
             continue
 
         values = _model_inputs(frame, names, output_metadata.get('model_entities'))
 
-        if fix_context and has_context_token and "game_context" in names:
-            context = values["game_context"]
-            context[:, CONTEXT_FEATURES.index("game_seconds_remaining")] = 300.0
-            context[:, CONTEXT_FEATURES.index("is_overtime")] = 0.0
-            context[:, CONTEXT_FEATURES.index("blue_score")] = 0.0
-            context[:, CONTEXT_FEATURES.index("orange_score")] = 0.0
-
         logits = []
         tensors = ({name: torch.from_numpy(value).to(device) for name, value in values.items()}
                    if torchscript or native else None)
+
+        masking = entity_masking(source, frame) if callable(entity_masking) else entity_masking
+        mask = None
+        if masking is not None:
+            import torch
+
+            players = tensors["players"] if tensors is not None else torch.from_numpy(values["players"])
+            mask = _entity_mask(players, output_metadata.get("model_entities", "all"), masking, generator)
+
+        if tensors is not None:
+            if mask is not None:
+                tensors["entity_mask"] = mask
+            elif accepts_mask:
+                tensors["entity_mask"] = torch.zeros((frame.height, 44), dtype=torch.bool, device=device)
+        elif accepts_mask:
+            values["entity_mask"] = mask.numpy() if mask is not None else np.zeros((frame.height, 44), bool)
 
         for start in range(0, frame.height, batch_size):
             end = min(start + batch_size, frame.height)
