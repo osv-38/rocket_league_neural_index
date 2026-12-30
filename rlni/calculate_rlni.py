@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
-import shutil
 import subprocess
-import sys
-import tempfile
 import torch
 import numpy as np
 import polars as pl
@@ -20,126 +16,13 @@ from lgps.inference import (
     _player_slots, _prepare_if_needed, _probabilities, _read_frame, load_native_lgps_model,
 )
 
+
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGE_DIR = Path(__file__).resolve().parent
-CRATE_MANIFEST = PACKAGE_DIR / 'Cargo.toml'
-
-if __package__ in (None, ''):
-    for directory in (PACKAGE_DIR, ROOT):
-        directory_text = str(directory)
-        if directory_text not in sys.path:
-            sys.path.insert(0, directory_text)
-
-
-
+BINARY = ROOT / 'rlni/target/release' / ('rlni.exe' if os.name == 'nt' else 'rlni')
 RLNI_SUFFIX = '_rocket_league_neural_index'
 CHANNELS = tuple(name.removeprefix('latent_') for name in PROBABILITY_COLUMNS)
 CHECKPOINT = ROOT / 'results/lgps/lgps_transformer.pt'
 SEGMENT_DTYPE = np.cumsum(np.ones(1, dtype=bool)).dtype
-
-def _binary_name():
-    return 'rlni.exe' if os.name == 'nt' else 'rlni'
-
-
-def _crate_target_dir():
-    configured = os.environ.get('RLNI_RUST_TARGET_DIR') or os.environ.get('CARGO_TARGET_DIR')
-    if configured:
-        path = Path(configured).expanduser()
-        return path if path.is_absolute() else PACKAGE_DIR / path
-    default = PACKAGE_DIR / 'target'
-    if (default.exists() and os.access(default, os.W_OK)) or (
-            not default.exists() and os.access(PACKAGE_DIR, os.W_OK)):
-        return default
-    digest = hashlib.sha256(str(PACKAGE_DIR).encode('utf-8')).hexdigest()[:12]
-    return Path(tempfile.gettempdir()) / f'rlni-rust-{digest}'
-
-
-def _crate_source_mtime():
-    paths = [PACKAGE_DIR / 'Cargo.toml', PACKAGE_DIR / 'Cargo.lock']
-    source_dir = PACKAGE_DIR / 'src'
-    if source_dir.is_dir():
-        paths.extend(source_dir.rglob('*.rs'))
-    newest = 0.0
-    for path in paths:
-        try:
-            newest = max(newest, path.stat().st_mtime)
-        except OSError:
-            continue
-    return newest
-
-
-def build_rust_binary():
-    """Build the RLNI Rust binary with Cargo and return its path."""
-    target_dir = _crate_target_dir()
-    binary = target_dir / 'release' / _binary_name()
-    if not CRATE_MANIFEST.is_file():
-        raise RuntimeError(f'Missing RLNI Rust manifest: {CRATE_MANIFEST}')
-    cargo = shutil.which('cargo')
-    if cargo is None:
-        raise RuntimeError(
-            'cargo is required to build the RLNI Rust binary. '
-            'Install a Rust toolchain or set RLNI_RUST_BINARY to a prebuilt binary.'
-        )
-    command = [cargo, 'build', '--release', '--manifest-path', str(CRATE_MANIFEST)]
-    if (PACKAGE_DIR / 'Cargo.lock').is_file():
-        command.insert(3, '--locked')
-    environment = os.environ.copy()
-    environment['CARGO_TARGET_DIR'] = str(target_dir)
-    completed = subprocess.run(
-        command, cwd=str(PACKAGE_DIR), env=environment, capture_output=True, text=True, check=False,
-    )
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
-        raise RuntimeError(f'Failed to build RLNI Rust binary: {detail}')
-    if not binary.is_file():
-        raise RuntimeError(f'Cargo build did not produce {binary}')
-    return binary
-
-
-def rust_binary():
-    """Return the RLNI Rust binary path, building it when stale or missing."""
-    override = os.environ.get('RLNI_RUST_BINARY')
-    if override:
-        path = Path(override).expanduser()
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        return path
-
-    target_dir = _crate_target_dir()
-    binary = target_dir / 'release' / _binary_name()
-    try:
-        fresh = binary.is_file() and binary.stat().st_mtime >= _crate_source_mtime()
-    except OSError:
-        fresh = False
-    return binary if fresh else build_rust_binary()
-
-
-def _run_binary(binary, request):
-    try:
-        message = json.dumps(request, separators=(',', ':'), allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError(f'Failed to encode RLNI Rust request: {error}') from error
-    try:
-        completed = subprocess.run(
-            [str(binary)], input=message, capture_output=True, text=True,
-            encoding='utf-8', check=False,
-        )
-    except OSError as error:
-        raise RuntimeError(f'Failed to run RLNI Rust binary {binary}: {error}') from error
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout).strip()
-        raise RuntimeError(f'RLNI Rust binary failed{": " + detail if detail else ""}')
-    line = completed.stdout.strip()
-    if not line:
-        detail = completed.stderr.strip()
-        raise RuntimeError(f'RLNI Rust binary returned no output{": " + detail if detail else ""}')
-    try:
-        response = json.loads(line)
-    except json.JSONDecodeError as error:
-        raise RuntimeError(f'RLNI Rust binary returned invalid JSON: {line[:200]!r}') from error
-    if not isinstance(response, dict):
-        raise RuntimeError('RLNI Rust binary returned a non-object JSON response')
-    return response
 
 
 def _column_optionals(frame, name):
@@ -191,11 +74,11 @@ def _rosters(frame):
 
 
 class RocketLeagueNeuralIndex:
-    mask_context = True
+    mask_context = False
 
     def __init__(self, lgps_model_path=None, *, lgps_model=None, device='auto', sample_rate=None,
                  shapley_mode='exact', seed=0, lgps_batch_size=256,
-                 frame_batch_size=64, precision='fp32', threads=None, mask_context=True):
+                 frame_batch_size=64, precision='fp32', threads=None, mask_context=False):
         if shapley_mode not in ('exact', 'approximate'):
             raise ValueError(f'Unknown shapley_mode: {shapley_mode}')
         self.mask_context = bool(mask_context)
@@ -215,9 +98,8 @@ class RocketLeagueNeuralIndex:
             raise ValueError('RLNI requires an LGPS model with player entities')
 
         self.horizon = None if open_horizon(config.horizon_seconds) else float(config.horizon_seconds)
-        if self.horizon is not None:
-            if config.two_way_prediction or not math.isfinite(self.horizon) or self.horizon <= 0:
-                raise ValueError('Finite-horizon RLNI requires three-way LGPS probabilities and a positive horizon')
+        if self.horizon is not None and (not math.isfinite(self.horizon) or self.horizon <= 0):
+            raise ValueError('Expected a positive finite horizon, zero, or None')
 
         self.device = device
         self._explicit_rate = sample_rate is not None
@@ -261,11 +143,6 @@ class RocketLeagueNeuralIndex:
             feed = {name: torch.as_tensor(value if name == 'entity_types' else value[indices],
                                           device=self.device) for name, value in values.items()}
 
-            # The ball is token zero. Unincluded players remain present with LGPS's
-            # learned mask embedding as the fixed reference player state, while all
-            # physical non-player entities stay observed. Game context is masked by
-            # default, including on boundary frames and the fully observed coalition;
-            # mask_context=False keeps it observed on every prediction.
             hidden = np.zeros((len(indices), 44), dtype=bool)
             hidden[:, 43] = self.mask_context
             on_field = PLAYER_FEATURES.index('on_field')
@@ -291,7 +168,6 @@ class RocketLeagueNeuralIndex:
             'players': players,
             'shapley_mode': self.shapley_mode,
             'teams': teams,
-            'horizon': self.horizon,
             'sample_rate': float(sample_rate),
             'source_hz': float(SOURCE_HZ),
             'frame_batch_size': int(self.frame_batch_size),
@@ -325,9 +201,11 @@ class RocketLeagueNeuralIndex:
         count = frame.height
         ticks = frame['frame_number'].to_numpy().astype(np.int64)
         values = _model_inputs(frame, _native_lgps_inputs(self.model), self.model.model_entities)
-        binary = rust_binary()
-        request_payload = self._prepare_roster(players, teams, ticks, frame, sample_rate, segment)
-        plan = _run_binary(binary, {'op': 'prepare', 'request': request_payload})
+        roster = self._prepare_roster(players, teams, ticks, frame, sample_rate, segment)
+        plan = json.loads(subprocess.run(
+            [BINARY], input=json.dumps({'op': 'prepare', 'request': roster}, allow_nan=False),
+            stdout=subprocess.PIPE, text=True, check=True,
+        ).stdout)
         seconds = np.asarray(plan['seconds'], dtype=np.float64)
         segments = np.asarray(plan['segments'], dtype=np.int64).astype(SEGMENT_DTYPE, copy=False)
         next_segment = int(plan['next_segment'])
@@ -348,15 +226,18 @@ class RocketLeagueNeuralIndex:
             current = np.repeat(frames, len(coalition_masks))
             masks = np.tile(coalition_masks, len(frames))
             predictions = self._predict(values, current, positions, masks)
-
             batch_predictions.extend(predictions.ravel().tolist())
 
-        result = _run_binary(binary, {
+        payload = {
             'op': 'compute',
-            'request': request_payload,
+            'request': roster,
             'boundary_predictions': boundary_predictions.ravel().tolist(),
             'batch_predictions': batch_predictions,
-        })
+        }
+        result = json.loads(subprocess.run(
+            [BINARY], input=json.dumps(payload, allow_nan=False, separators=(',', ':')),
+            stdout=subprocess.PIPE, text=True, check=True,
+        ).stdout)
         observed = _wire_floats(result['observed']).reshape(count, len(PROBABILITY_COLUMNS))
         delta = _wire_floats(result['delta']).reshape(count, len(PROBABILITY_COLUMNS))
         if len(result['players']) != players:
@@ -374,13 +255,20 @@ class RocketLeagueNeuralIndex:
             player_result = result['players'][bit]
             added = _wire_floats(player_result['added'])
             lost = _wire_floats(player_result['lost'])
+            # Rust applies the value function to the signed, time-weighted
+            # channels: offensive_rlni - defensive_rlni.
             net = _wire_floats(player_result['net'])
             channel_values = _wire_floats(player_result['channels']).reshape(count, len(CHANNELS))
+            for index, side in enumerate(('blue', 'orange', 'neither')):
+                columns[f'player_{player}_{side}_rlni'] = channel_values[:, index] * seconds
+            columns[f'player_{player}_offensive_rlni'] = added
+            columns[f'player_{player}_defensive_rlni'] = lost
             scores = {
                 'goal_probability_added': added, 'goal_probability_lost': lost,
                 **{name: channel_values[:, index] for index, name in enumerate(CHANNELS)},
             }
             prefix = f'player_{player}{RLNI_SUFFIX}'
+            columns[f'player_{player}_rlni'] = net
             columns[prefix] = net
             columns.update({f'{prefix}_{name}': value for name, value in scores.items()})
 
@@ -411,7 +299,7 @@ class RocketLeagueNeuralIndex:
         return frame.with_columns(aligned.drop('frame_number').get_columns())
 
     def score(self, sources):
-        """Return each replay in frame order with LGPS and RLNI on evaluated rows."""
+        # Return each replay in frame order with LGPS and RLNI on evaluated rows.
         if self.model is None:
             raise RuntimeError('RLNI scorer is closed')
         if isinstance(sources, (str, Path, pl.DataFrame)):

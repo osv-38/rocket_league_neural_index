@@ -55,7 +55,7 @@ BOOST_PAD_Z = np.r_[np.full(6, 73.0), np.full(28, 70.0)].astype(np.float32)
 TARGET_SAMPLE_RATE = 10.0
 RECORD_BATCH_ROWS = 65_536
 WRITE_BATCH_ROWS = 1_048_576
-PREPARED_CACHE_VERSION = 17
+PREPARED_CACHE_VERSION = 21
 EVENT_FLAG_COLUMNS = ('kickoff_in_progress', 'goal_in_progress')
 
 OUTPUT_COLUMNS = (
@@ -83,7 +83,6 @@ OUTPUT_COLUMNS = (
     *GOAL_COLUMNS,
     *BOOST_COLUMNS,
     *(name for name in EVENT_FLAG_COLUMNS if name not in CONTEXT_FEATURES),
-    'random_augmentation',
 )
 
 PLAYER_CORE_FEATURES = (
@@ -290,6 +289,7 @@ def selected_source_columns(available):
     optional = {
         name for name in ('replay_datetime', 'replay_date',
                           'goal_event_id', 'goal_event_team_id',
+                          'frame_time', 'boost_pad_available_mask',
                           *EVENT_FLAG_COLUMNS)
         if name in available
     }
@@ -483,7 +483,72 @@ def resolve_match_roster(frame):
     return selected, valid_strength
 
 
-def remap_match_roster(frame, selected):
+def boost_pickups(frame):
+    # Yield (row, kind, source slot, pad, pickup time) for each pickup, including simultaneous ones.
+    available = set(frame.columns)
+    if 'boost_pickup_type' not in available:
+        return
+
+    def strings(name):
+        return frame[name].cast(pl.String, strict=False).fill_null('').to_numpy()
+
+    kinds = strings('boost_pickup_type')
+    rows = (first_event_rows(strings('boost_pickup_event_id'))
+            if 'boost_pickup_event_id' in available else np.flatnonzero(kinds != ''))
+    pads = strings('boost_pickup_pads') if 'boost_pickup_pads' in available else None
+    timestamps = strings('boost_pickup_times') if 'boost_pickup_times' in available else None
+    owners = strings('boost_pickup_owners') if 'boost_pickup_owners' in available else None
+    slot_columns = sorted(
+        (name for name in available
+         if name.startswith('boost_pickup_event_player_') and name.endswith('_slot')),
+        key=lambda name: int(name.split('_')[-2]),
+    )
+    slots = [numeric(frame, name, -1) for name in slot_columns]
+    positions = {}
+
+    for row in rows:
+        # The parser writes parallel pipe-delimited lists. Owner 0 means
+        # unknown and must keep its place even if actor columns omit it.
+        pad_ids = pads[row].split('|') if pads is not None and pads[row] else []
+        stamps = timestamps[row].split('|') if timestamps is not None and timestamps[row] else []
+        owner_ids = owners[row].split('|') if owners is not None and owners[row] else []
+        for ordinal, kind in enumerate(kinds[row].split('|')):
+            if kind == 'reset':
+                yield row, kind, None, None, np.nan
+                continue
+            if kind not in ('big', 'small'):
+                continue
+
+            if owner_ids:
+                owner = owner_ids[ordinal] if ordinal < len(owner_ids) else ''
+                slot = int(owner) if owner.isdigit() else None
+            else:
+                slot = int(slots[ordinal][row]) if ordinal < len(slots) else None
+            pad = pad_ids[ordinal] if ordinal < len(pad_ids) else ''
+            pad = int(pad) if pad.isdigit() else None
+            if pad is not None and (pad >= 34 or (pad < 6) != (kind == 'big')):
+                pad = None
+            # Older exports only have actor columns. Infer each pad from
+            # that actor's original position before the roster is reordered.
+            if pad is None and slot is not None and slot > 0:
+                if slot not in positions:
+                    positions[slot] = np.column_stack([
+                        numeric(frame, f'player_{slot}_pos_{axis}', np.nan) for axis in 'xyz'
+                    ])
+                position = positions[slot][row]
+                if np.isfinite(position).all() and position[2] < 250:
+                    candidates = np.arange(6) if kind == 'big' else np.arange(6, 34)
+                    distance = np.linalg.norm(BOOST_POSITIONS[candidates] - position[:2], axis=1)
+                    if distance.min() <= 450:
+                        pad = int(candidates[distance.argmin()])
+            try:
+                pickup_time = float(stamps[ordinal])
+            except (IndexError, ValueError):
+                pickup_time = np.nan
+            yield row, kind, slot, pad, pickup_time
+
+
+def remap_match_roster(frame, selected, pickups=None):
     # Map dynamic source slots to the model’s stable blue-then-orange six slots.
     available = set(frame.columns)
     missing_contact = [source for team in (0, 1) for source in selected[team]
@@ -546,62 +611,29 @@ def remap_match_roster(frame, selected):
         )
         updates.append(contact.cast(pl.Float32).alias(target_prefix + 'touching_ball'))
 
-    pickup_columns = tuple(
-        name
-        for name in available
-        if name.startswith('boost_pickup_event_player_') and name.endswith('_slot')
-    )
-    event_slot_arrays = []
-
-    for column in pickup_columns:
-        values = numeric(frame, column, -1.0).astype(np.int64)
-        mapped = np.full(values.shape, -1, dtype=np.int64)
-
-        for source, destination in mapping.items():
-            mapped[values == source] = destination
-
-        updates.append(pl.Series(column, pa.array(mapped, mask=mapped < 0)))
-        event_slot_arrays.append(values)
-    # Event rows can fall between 10 Hz training samples. Mark the matching
-    # stable player entity so the pickup remains visible at the next sample.
-    event_ids = (frame['boost_pickup_event_id'].cast(pl.String, strict=False)
-                 .fill_null('').to_numpy() if 'boost_pickup_event_id' in available
-                 else np.full(frame.height, '', dtype=object))
-    event_kinds = (frame['boost_pickup_type'].cast(pl.String, strict=False)
-                   .fill_null('').to_numpy() if 'boost_pickup_type' in available
-                   else np.full(frame.height, '', dtype=object))
-    first_rows = first_event_rows(event_ids)
-    event_slots = (np.column_stack(event_slot_arrays) if event_slot_arrays
-                   else np.empty((frame.height, 0), dtype=np.int64))
-
-    for source, destination in mapping.items():
-        participant = (np.any(event_slots == source, axis=1) if event_slots.shape[1]
-                       else np.zeros(frame.height, dtype=bool))
-        event_rows = first_rows[participant[first_rows]]
-        big = np.zeros(frame.height, dtype=np.float32)
-        small = np.zeros(frame.height, dtype=np.float32)
-        big_rows = event_rows[event_kinds[event_rows] == 'big']
-        small_rows = event_rows[event_kinds[event_rows] == 'small']
-        big[big_rows] = 1.0
-        small[small_rows] = 1.0
-        updates.extend((
-            pl.Series(f'player_{destination}_is_picking_up_big_boost', big),
-            pl.Series(f'player_{destination}_is_picking_up_small_boost', small),
-        ))
+    # Owner slots refer to the original replay, before sorting the roster.
+    flags = {(source, kind): np.zeros(frame.height, dtype=np.float32)
+             for source in mapping for kind in ('big', 'small')}
+    if pickups is None:
+        pickups = boost_pickups(frame)
+    for row, kind, source, _, _ in pickups:
+        if source in mapping:
+            flags[source, kind][row] = 1.0
+    for (source, kind), values in flags.items():
+        updates.append(pl.Series(f'player_{mapping[source]}_is_picking_up_{kind}_boost', values))
 
     mapped = frame.with_columns(updates)
     keep_columns = set(OUTPUT_COLUMNS) | {
+        'frame_time', 'boost_pad_available_mask',
         'frame_delta', 'frame_seconds_elapsed', 'frame_is_active',
         'blue_team_score', 'orange_team_score',
-        'goal_event_id', 'goal_event_team_id', 'boost_pickup_event_id',
-        'boost_pickup_type', 'replay_datetime', 'replay_date',
-    } | set(pickup_columns)
+        'goal_event_id', 'goal_event_team_id', 'replay_datetime', 'replay_date',
+    }
     return mapped.select(column for column in mapped.columns if column in keep_columns)
 
 
-def attach_boost_state(frame):
+def attach_boost_state(frame, pickups=None):
     # Causally reconstruct pad availability without iterating every frame.
-    available = set(frame.columns)
     times = frame['_source_time'].to_numpy()
     stints = frame['stint_id'].cast(pl.Int64, strict=False).fill_null(-1).to_numpy()
     values = np.zeros((frame.height, 34, len(BOOST_FEATURES)), dtype=np.float32)
@@ -612,73 +644,46 @@ def attach_boost_state(frame):
     values[:, :6, 3] = 1.0
     values[:, 6:, 4] = 1.0
     cooldown = np.r_[np.full(6, 10.0), np.full(28, 4.0)]
-    pickup_slots = [
-        name
-        for name in available
-        if name.startswith('boost_pickup_event_player_') and name.endswith('_slot')
-    ]
-    event_times = [[] for _ in range(34)]
-    ready_times = [[] for _ in range(34)]
-    stint_starts = np.flatnonzero(np.r_[True, stints[1:] != stints[:-1]])
-    # Every pad resets at a stint boundary. Store those reset events once and
-    # merge them per pad below instead of running 34 Python appends per stint.
-    reset_times = times[stint_starts]
+    # Preserve all 34 bits. A null or absent mask falls back to the timer.
+    mask = (frame['boost_pad_available_mask'].cast(pl.Int64, strict=False)
+            .fill_null(-1).to_numpy() if 'boost_pad_available_mask' in frame.columns else None)
+    clock = (frame['frame_time'].cast(pl.Float64, strict=False).to_numpy()
+             if 'frame_time' in frame.columns else None)
+    resets = np.r_[True, stints[1:] != stints[:-1]]
+    events = [[] for _ in range(34)]
+    if pickups is None:
+        pickups = boost_pickups(frame)
+    for index, kind, _, pad, timestamp in pickups:
+        if kind == 'reset':
+            resets[index] = True
+        elif pad is not None:
+            events[pad].append((index, timestamp))
 
-    if {'boost_pickup_event_id', 'boost_pickup_type'}.issubset(available):
-        event_ids = (frame['boost_pickup_event_id'].cast(pl.String, strict=False)
-                     .fill_null('').to_numpy())
-        kinds = frame['boost_pickup_type'].cast(pl.String, strict=False).fill_null('').to_numpy()
-        event_rows = first_event_rows(event_ids)
-        slots = (np.column_stack([
-            numeric(frame, column, -1.0).astype(np.int64) for column in pickup_slots
-        ]) if pickup_slots else np.empty((frame.height, 0), dtype=np.int64))
-        positions = {
-            slot: np.column_stack([numeric(frame, f'player_{slot}_pos_{axis}', np.nan) for axis in 'xyz'])
-            for slot in PLAYER_SLOTS
-        }
+    # Carry forward only events already observed. The parser can timestamp a
+    # pickup between frames, so its timestamp must not select the event row.
+    rows = np.arange(frame.height)
+    for pad, pickups_for_pad in enumerate(events):
+        starts = np.where(resets, rows, -1)
+        deadlines = np.full(frame.height, -np.inf)
+        exact = np.full(frame.height, np.nan)
+        for index, timestamp in pickups_for_pad:
+            starts[index] = index
+            deadlines[index] = times[index] + cooldown[pad]
+            exact[index] = timestamp + cooldown[pad]
 
-        for index in event_rows:
-            kind = kinds[index]
-
-            if kind == 'reset':
-                for pad in range(34):
-                    event_times[pad].append(times[index])
-                    ready_times[pad].append(times[index])
-
-                continue
-
-            if kind not in ('big', 'small'):
-                continue
-
-            candidates = np.arange(6) if kind == 'big' else np.arange(6, 34)
-
-            for slot in slots[index]:
-                if slot not in PLAYER_SLOTS:
-                    continue
-
-                position = positions[int(slot)][index]
-
-                if not np.isfinite(position).all() or position[2] >= 250:
-                    continue
-
-                distance = np.linalg.norm(BOOST_POSITIONS[candidates] - position[:2], axis=1)
-
-                if distance.min() <= 450:
-                    pad = int(candidates[distance.argmin()])
-                    event_times[pad].append(times[index])
-                    ready_times[pad].append(times[index] + cooldown[pad])
-
-    for pad in range(34):
-        event = np.concatenate((reset_times, np.asarray(event_times[pad], dtype=np.float64)))
-        ready = np.concatenate((reset_times, np.asarray(ready_times[pad], dtype=np.float64)))
-        order = np.argsort(event, kind='stable')
-        event, ready = event[order], ready[order]
-        prior = np.searchsorted(event, times, side='right') - 1
-        refill = np.zeros(frame.height, dtype=np.float32)
-        valid = prior >= 0
-        refill[valid] = np.maximum(ready[prior[valid]] - times[valid], 0.0)
+        prior = np.maximum.accumulate(starts)
+        remaining = deadlines[prior] - times
+        if clock is not None:
+            # Never mix absolute replay timestamps with accumulated deltas.
+            precise = exact[prior] - clock
+            remaining = np.where(np.isfinite(precise), precise, remaining)
+        refill = np.clip(remaining, 0.0, cooldown[pad])
+        available = refill <= 0.0
+        if mask is not None:
+            available = np.where(mask >= 0, (mask & (1 << pad)) != 0, available)
+            refill[available] = 0.0
         values[:, pad, 6] = refill
-        values[:, pad, 5] = refill <= 0.0
+        values[:, pad, 5] = available
 
     return frame.with_columns(
         pl.Series(name, values.reshape(frame.height, -1)[:, index])
@@ -686,77 +691,20 @@ def attach_boost_state(frame):
     )
 
 
-def apply_random_augmentation(frame):
-    # Apply a selected 180-degree field rotation to every world-state field.
-    selected = frame['random_augmentation'].to_numpy().astype(bool, copy=False)
-
-    if not selected.any():
-        return frame
-
-    updates = []
-
-    for prefix in ('ball', *(f'player_{slot}' for slot in PLAYER_SLOTS)):
-        # Position, linear velocity, and angular velocity are world vectors.
-        for field in ('pos', 'vel', 'ang_vel'):
-            for axis in ('x', 'y'):
-                column = f'{prefix}_{field}_{axis}'
-                values = numeric(frame, column, np.nan)
-                values[selected] *= -1.0
-                updates.append(pl.Series(column, values))
-
-        if prefix.startswith('player_'):
-            # Replay dodge impulses are world-space vectors; dodge torque is
-            # car-relative and stays in the local frame.
-            for field in ('dodge_impulse', 'double_jump_impulse'):
-                for axis in ('x', 'y'):
-                    column = f'{prefix}_{field}_{axis}'
-                    values = numeric(frame, column, np.nan)
-                    values[selected] *= -1.0
-                    updates.append(pl.Series(column, values))
-
-        quaternion_columns = tuple(f'{prefix}_rot_{axis}' for axis in 'xyzw')
-        quaternion = np.column_stack([numeric(frame, column, np.nan) for column in quaternion_columns])
-        rotated = quaternion[selected]
-        x, y, z, w = rotated.T
-        rotated = np.column_stack((-y, x, w, -z))
-        norm = np.linalg.norm(rotated, axis=1, keepdims=True)
-        rotated = np.divide(rotated, norm, out=np.full_like(rotated, np.nan), where=norm > 1e-8)
-        rotated *= np.where(rotated[:, 3:4] < 0.0, -1.0, 1.0)
-        quaternion[selected] = rotated
-        updates.extend(pl.Series(column, quaternion[:, index]) for index, column in enumerate(quaternion_columns))
-
-    for prefix in ('blue_goal', 'orange_goal'):
-        for field in ('pos', 'opening_direction'):
-            for axis in ('x', 'y'):
-                column = f'{prefix}_{field}_{axis}'
-                values = numeric(frame, column, np.nan)
-                values[selected] *= -1.0
-                updates.append(pl.Series(column, values))
-
-    for pad in range(34):
-        for axis in ('x', 'y'):
-            column = f'boost_pad_{pad:02d}_pos_{axis}'
-            values = numeric(frame, column, np.nan)
-            values[selected] *= -1.0
-            updates.append(pl.Series(column, values))
-
-    return frame.with_columns(updates)
-
-
-def randomize_prepared_replay(frame):
-    # Choose one field orientation per stint, then rotate cached replay data.
-    stints = frame['stint_id'].cast(pl.Int64, strict=False).fill_null(-1).to_numpy()
-    _, group = np.unique(stints, return_inverse=True)
-    selected = (np.random.random(group.max() + 1) < 0.5)[group]
-    columns = frame.columns
-    transformed = apply_random_augmentation(frame.with_columns(
-        pl.Series('random_augmentation', selected)
-    ))
-    return transformed.select(columns)
+def _frame_draw(frame, seed, epoch, stream):
+    # One fair draw per frame, stable across shards, batches and lookahead.
+    clock = next((name for name in ('frame_number', '_sample_tick', '_source_time')
+                  if name in frame.columns), None)
+    if clock is None:
+        # Legacy prepared rows without a frame identifier use the worker RNG.
+        return pl.Series(np.random.random(frame.height) < 0.5)
+    key = pl.struct('replay_id', 'stint_id', clock, pl.lit(epoch).alias('_epoch'),
+                    pl.lit(stream).alias('_stream'))
+    return frame.select((key.hash(seed=seed) % 2) == 0).to_series()
 
 
 def prepared_sample_rate(frame, requested=None):
-    """Read the stored cadence when available. Only raw frames can be resampled."""
+    # Read the stored cadence when available. Only raw frames can be resampled.
     if frame.is_empty() or '_sample_rate' not in frame:
         return requested
     rates = frame['_sample_rate'].unique().to_list()
@@ -770,7 +718,7 @@ def prepared_sample_rate(frame, requested=None):
 
 def prepare_replay(
     frame,
-    random_augmentation=False,
+    *,
     target_sample_rate=TARGET_SAMPLE_RATE,
     inference=False,
     include_replay_date=False,
@@ -794,7 +742,8 @@ def prepare_replay(
             raise ValueError('frame_number must be strictly increasing within a replay')
 
     selected, valid_strength = resolve_match_roster(frame)
-    frame = remap_match_roster(frame, selected)
+    pickups = list(boost_pickups(frame))
+    frame = remap_match_roster(frame, selected, pickups)
     # Preserve pickup events when reducing 30 Hz replay rows to a lower model
     # sample rate: a row marks a pickup in the preceding sampling interval.
     pickup_updates = []
@@ -886,14 +835,6 @@ def prepare_replay(
 
     current_stints = frame['stint_id'].cast(pl.Int64).fill_null(-1).to_numpy()
 
-    if random_augmentation:
-        # All frames in a stint share one orientation so future-state labels
-        # remain in the coordinate system of the evaluated frame.
-        _, group = np.unique(current_stints, return_inverse=True)
-        augmentation = (np.random.random(group.max() + 1) < 0.5)[group]
-    else:
-        augmentation = np.zeros(frame.height, dtype=bool)
-
     updates = [
         pl.Series('_sample_tick', sample_ticks),
         pl.lit(SOURCE_HZ if keep_all_active else float(target_sample_rate)).alias('_sample_rate'),
@@ -905,10 +846,6 @@ def prepare_replay(
           for feature, value in zip(GOAL_FEATURES, BLUE_GOAL, strict=True)),
         *(pl.lit(value, dtype=pl.Float32).alias(f'orange_goal_{feature}')
           for feature, value in zip(GOAL_FEATURES, ORANGE_GOAL, strict=True)),
-        pl.Series(
-            'random_augmentation',
-            augmentation,
-        ),
     ]
 
     for slot in PLAYER_SLOTS:
@@ -934,8 +871,7 @@ def prepare_replay(
                     .alias(prefix + feature)
                 )
 
-    frame = attach_boost_state(frame.with_columns(updates))
-    frame = apply_random_augmentation(frame)
+    frame = attach_boost_state(frame.with_columns(updates), pickups)
     frame = frame.with_columns(
         pl.col(name).cast(pl.Boolean, strict=False).fill_null(False).alias(name)
         if name in available_columns else pl.lit(False).alias(name)
@@ -1028,6 +964,10 @@ def player_team_columns(slots):
     return tuple(f"player_{slot}_team_id" for slot in slots if slot is not None)
 
 def player_slots(frame: pl.DataFrame, max_players_per_team: int) -> tuple[int | None, ...]:
+    # Fixed rosters already include padding (team 2) and can change team IDs
+    # between rows. Compact legacy rosters need the same layout for auxiliary labels.
+    if all(f"player_{slot}_team_id" in frame.columns for slot in PLAYER_SLOTS):
+        return PLAYER_SLOTS
     teams: dict[int, list[int]] = {0: [], 1: []}
 
     for column in frame.columns:
@@ -1098,7 +1038,7 @@ class LGPSEntityTokenizer:
         if any(column in frame.columns for column in GOAL_COLUMNS) and not has_goals:
             raise ValueError("all goal geometry columns must be supplied together")
 
-        slots = tuple(range(1, 7)) if has_goals else player_slots(frame, self.max_players_per_team)
+        slots = player_slots(frame, self.max_players_per_team)
         required = {
             *CONTEXT_FEATURES,
             *player_feature_columns(slots),
@@ -1189,16 +1129,6 @@ class LGPSEntityTokenizer:
                 (frame.height, 2, len(GOAL_FEATURES)),
             ).copy()
         )
-
-        if "_rotate_180" in frame.columns and not has_goals:
-            rotate = frame["_rotate_180"].to_numpy().astype(bool)
-            signs = np.where(
-                rotate[:, None, None],
-                np.asarray([-1.0, -1.0, 1.0], dtype=np.float32),
-                np.asarray([1.0, 1.0, 1.0], dtype=np.float32),
-            )
-            goals[:, :, :3] *= signs
-            goals[:, :, 6:9] *= signs
 
         player_teams = np.column_stack([
             numeric_values[:, numeric_index[f"player_{slot}_team_id"]]
@@ -1310,6 +1240,7 @@ class LGPSBatchBuilder:
         if include_aux and self.aux_tasks:
             result.update(build_aux_targets(
                 frame, indices, self.aux_tasks, self.sample_rate,
+                roster=player_slots(frame, MAX_PLAYERS_PER_TEAM),
             ))
 
         return result
@@ -1571,7 +1502,84 @@ class LGPSReplaySource:
             yield pending.slice(0, count + lookahead), count
             pending = pending.slice(count)
 
-class LGPSPreparedBatchDataset(IterableDataset):
+def rotate_training_batch(batch, rows):
+    # Rotate the current state and every future ball horizon in the same basis.
+    for key in ('ball', 'players', 'aux_ball_targets'):
+        if key not in batch:
+            continue
+        state = batch[key][rows]
+        state[..., [0, 1, 3, 4, 6, 7]] *= -1
+        if key == 'players':
+            # Impulses are in world space, torque and controls are car-relative.
+            for field in ('dodge_impulse', 'double_jump_impulse'):
+                start = PLAYER_FEATURES.index(field + '_x')
+                state[..., start:start + 2] *= -1
+        q = state[..., 9:13]
+        x, y, z, w = q.unbind(-1)
+        rotated = torch.stack((-y, x, w, -z), dim=-1)
+        q.copy_(torch.where(torch.isfinite(q).all(-1, keepdim=True), rotated, q))
+        batch[key][rows] = state
+
+    for key in ('goals', 'big_boosts', 'small_boosts'):
+        if key in batch:
+            batch[key][rows, :, :2] *= -1
+    batch['goals'][rows, :, 6:8] *= -1
+
+
+def switch_training_batch(batch, rows):
+    # Swap team identity after target construction, preserving physical player IDs.
+    teams = batch['entity_teams']
+    active = rows[:, None] & (batch['entity_types'] == 1) & (teams < 2)
+    teams[active] = 1 - teams[active]
+    batch['goals'][rows] = batch['goals'][rows].flip(1)
+    context = batch['game_context']
+    blue, orange = (CONTEXT_FEATURES.index(name) for name in ('blue_score', 'orange_score'))
+    context[rows, blue], context[rows, orange] = context[rows, orange], context[rows, blue]
+
+    # Two equally sized time distributions followed by an optional neither class.
+    temporal = batch['temporal_targets']
+    width = temporal.shape[1] // 2
+    temporal[rows, :2*width] = temporal[rows, :2*width].roll(width, dims=1)
+    for key in ('collapsed_targets', 'horizon_targets'):
+        if key in batch:
+            labels = batch[key][rows]
+            batch[key][rows] = torch.where(labels == 2, labels, 1 - labels)
+
+
+class _TrainingBatches(IterableDataset):
+    def __init__(self, team_switch_seed, rotation_seed):
+        super().__init__()
+        self.team_switch_seed = team_switch_seed
+        self.rotation_seed = rotation_seed
+        # Persistent loader workers must observe epoch changes in the parent.
+        if team_switch_seed is not None or rotation_seed is not None:
+            self.epoch = torch.zeros((), dtype=torch.long).share_memory_()
+
+    def set_epoch(self, epoch):
+        if self.team_switch_seed is not None or self.rotation_seed is not None:
+            self.epoch.fill_(epoch)
+
+    def build_examples(self, frame, indices, include_aux, *, already_filtered=False):
+        if not already_filtered:
+            indices = self.builder.filter_indices(frame, indices)
+        batch = self.builder.build(frame, indices, include_aux, already_filtered=True)
+        if batch is None:
+            return None
+
+        # Only touch newly built tensors. The same source row may also be a
+        # future target for several examples with different orientations.
+        def draw(seed, stream):
+            flags = _frame_draw(frame, seed, self.epoch.item(), stream)
+            return torch.from_numpy(flags.to_numpy()[indices])
+
+        if self.rotation_seed is not None:
+            rotate_training_batch(batch, draw(self.rotation_seed, 'rotation'))
+        if self.team_switch_seed is not None:
+            switch_training_batch(batch, draw(self.team_switch_seed, 'teams'))
+        return batch
+
+
+class LGPSPreparedBatchDataset(_TrainingBatches):
     def __init__(
         self,
         source,
@@ -1583,8 +1591,11 @@ class LGPSPreparedBatchDataset(IterableDataset):
         split_end=None,
         lookahead=0,
         include_aux=False,
+        team_switch_seed=None,
+        random_augmentation=False,
+        seed=42,
     ):
-        super().__init__()
+        super().__init__(team_switch_seed, seed if random_augmentation else None)
         self.source = source
         self.builder = builder
         self.batch_size = batch_size
@@ -1618,7 +1629,11 @@ class LGPSPreparedBatchDataset(IterableDataset):
                 take = min(available, remaining)
 
                 for name, value in batch.items():
-                    pieces.setdefault(name, []).append(value[offset:offset + take])
+                    # Entity types describe the token layout, not individual frames.
+                    if name == 'entity_types':
+                        pieces.setdefault(name, [value])
+                    else:
+                        pieces.setdefault(name, []).append(value[offset:offset + take])
 
                 offset += take
                 remaining -= take
@@ -1653,7 +1668,7 @@ class LGPSPreparedBatchDataset(IterableDataset):
 
             for batch in batches:
                 frame, count = batch
-                prepared = self.builder.build(
+                prepared = self.build_examples(
                     frame, range(count), include_aux=self.include_aux,
                 )
 
@@ -1668,10 +1683,11 @@ class LGPSPreparedBatchDataset(IterableDataset):
             yield take_batch(buffered_rows)
 
 
-class LGPSRawReplayBatchDataset(IterableDataset):
+class LGPSRawReplayBatchDataset(_TrainingBatches):
     def __init__(self, source, builder, batch_size, *, split, rank=0, world_size=1,
-                 include_aux=False):
-        super().__init__()
+                 include_aux=False, team_switch_seed=None, random_augmentation=True, seed=42):
+        super().__init__(team_switch_seed if split == 'train' else None,
+                         seed if split == 'train' and random_augmentation else None)
         self.source = source
         self.builder = builder
         self.batch_size = batch_size
@@ -1711,7 +1727,7 @@ class LGPSRawReplayBatchDataset(IterableDataset):
 
         frame = (frames[0] if len(frames) == 1
                  else pl.concat(frames, how='vertical_relaxed', rechunk=False))
-        batch = self.builder.build(
+        batch = self.build_examples(
             frame, np.concatenate(indices), include_aux=self.include_aux,
             already_filtered=True,
         )
@@ -1735,14 +1751,8 @@ class LGPSRawReplayBatchDataset(IterableDataset):
         pending_replays = []
         pending_rows = 0
 
-        def emit_prepared(prepared, is_training, eligible=None):
+        def emit_prepared(prepared, eligible):
             nonlocal pending_rows
-
-            if is_training and not prepared.is_empty():
-                prepared = randomize_prepared_replay(prepared)
-
-            if eligible is None:
-                eligible = self.builder.filter_indices(prepared, range(prepared.height))
 
             if eligible.size:
                 pending_replays.append([prepared, eligible, 0])
@@ -1791,11 +1801,7 @@ class LGPSRawReplayBatchDataset(IterableDataset):
                     eligible = self.builder.filter_indices(prepared, range(prepared.height))
 
                     if eligible.size:
-                        yield from emit_prepared(
-                            prepared,
-                            self.split == 'train' and replay_split == 'train',
-                            eligible,
-                        )
+                        yield from emit_prepared(prepared, eligible)
 
                 continue
 
@@ -1830,7 +1836,6 @@ class LGPSRawReplayBatchDataset(IterableDataset):
                     else:
                         prepared = prepare_replay(
                             replay,
-                            random_augmentation=False,
                             target_sample_rate=self.source.sample_rate,
                         )
 
@@ -1864,10 +1869,7 @@ class LGPSRawReplayBatchDataset(IterableDataset):
                     replay_split = self.source.split_for_replay(source_name, replay_id)
 
                     if self.split == 'all' or replay_split == self.split:
-                        yield from emit_prepared(
-                            prepared, self.split == 'train' and replay_split == 'train',
-                            eligible,
-                        )
+                        yield from emit_prepared(prepared, eligible)
 
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             temporary_manifest = manifest_path.with_name(
@@ -1960,6 +1962,9 @@ class LGPSDataset:
             }
 
     def loader(self, batch_size, split):
+        rotate = split == 'train' and self.train_config.random_augmentation
+        team_switch_seed = (self.train_config.seed if split == 'train'
+                            and self.train_config.random_team_switching else None)
         source = self.test_source if split == 'test' and self.test_source is not None else self.source
 
         if source.is_raw:
@@ -1988,6 +1993,9 @@ class LGPSDataset:
 
             dataset = LGPSRawReplayBatchDataset(
                 source, self.builder, batch_size, split=raw_split,
+                random_augmentation=rotate,
+                seed=self.train_config.seed,
+                team_switch_seed=team_switch_seed,
                 rank=self.rank, world_size=self.world_size,
                 include_aux=(split == 'train' and bool(self.train_config.aux_tasks)),
             )
@@ -2027,6 +2035,9 @@ class LGPSDataset:
             source,
             self.builder,
             batch_size,
+            random_augmentation=rotate,
+            seed=self.train_config.seed,
+            team_switch_seed=team_switch_seed,
             rank=self.rank,
             world_size=self.world_size,
             split_start=split_start,
@@ -2047,12 +2058,10 @@ class LGPSDataset:
         return self.loader(self.train_config.batch_size, "train")
 
     def validation_loader(self):
-        batch_size = self.train_config.batch_size
-        return self.loader(min(self.train_config.validation_batch_size, batch_size), "validation")
+        return self.loader(self.train_config.validation_batch_size, "validation")
 
     def test_loader(self):
-        batch_size = self.train_config.batch_size
-        return self.loader(min(self.train_config.validation_batch_size, batch_size), "test")
+        return self.loader(self.train_config.validation_batch_size, "test")
 
 def _source_parquet_specs(source):
     source = Path(source)
@@ -2152,8 +2161,9 @@ def _prepare_source_shard(task):
                     else:
                         split = 'test' if test_replay_ids is not None and replay_id in test_replay_ids else 'train'
 
+                    # Shards are shared with evaluation. Augment only in the training loader.
                     prepared = prepare_replay(
-                        replay, random_augmentation=True,
+                        replay,
                         target_sample_rate=rate,
                     )
 
@@ -2224,7 +2234,7 @@ def prepare_dataset(source, output_dir, *, max_replays=None, target_sample_rate=
                 else:
                     split = 'test' if test_replay_ids is not None and replay_id in test_replay_ids else 'train'
 
-                prepared = prepare_replay(replay, random_augmentation=True,
+                prepared = prepare_replay(replay,
                                           target_sample_rate=target_sample_rate)
 
                 if not prepared.is_empty():

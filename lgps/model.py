@@ -197,6 +197,32 @@ EXPANDED_GEOMETRY_WIDTH = BASE_GEOMETRY_WIDTH + len(RELATION_NAMES) * len(RELATI
 def geometry_width(expanded_geometry):
     return EXPANDED_GEOMETRY_WIDTH if expanded_geometry else BASE_GEOMETRY_WIDTH
 
+def shuffle_player_slots(players, teams, mask, start):
+    # Permute all six slots, including padding, independently for every frame.
+    order = torch.rand_like(players[..., 0], dtype=torch.float32).topk(6, dim=1).indices
+    players = players.gather(1, order.unsqueeze(-1).expand_as(players))
+
+    def reorder(values, offset):
+        slots = values[:, offset:offset + 6].gather(1, order)
+        return torch.cat((values[:, :offset], slots, values[:, offset + 6:]), dim=1)
+
+    # Teams are packed by configured entity group, masks always use the full layout.
+    return players, reorder(teams, start), None if mask is None else reorder(mask, 1), order
+
+
+def canonicalize_orientation(state):
+    # Use a unit xyzw quaternion with positive w, breaking half-turn ties by x, y, z.
+    q = state[..., 9:13]
+    norm = torch.linalg.vector_norm(q, dim=-1, keepdim=True)
+    unit = q / norm.clamp_min(1e-8)
+    x, y, z, w = unit.unbind(-1)
+    pivot = torch.where(w != 0, w, torch.where(x != 0, x, torch.where(y != 0, y, z)))
+    canonical = torch.where(pivot[..., None] < 0, -unit, unit)
+    # Keep padding and missing-feature indicators intact.
+    valid = torch.isfinite(norm) & (norm > 1e-8)
+    return torch.cat((state[..., :9], torch.where(valid, canonical, q), state[..., 13:]), dim=-1)
+
+
 class RelationalGeometry(PairwiseGeometry):
     def __init__(self, expanded_geometry=False, pad_count=34):
         super().__init__()
@@ -687,16 +713,18 @@ def masking_entities(entity_masking, model_entities="all"):
 def sample_entity_mask(players, entity_masking="all", model_entities="all", *, generator=None):
     # Use the full entity order even when the model selects a subset.
     # Ball, six players, two goals, six big pads, 28 small pads, context.
-    # Pearl uniform masking gives every possible number of hidden entities
-    # equal probability, with equal odds for each entity within a frame.
     selected = masking_entities(entity_masking, model_entities)
     if not selected:
         return torch.zeros(players.shape[0], 44, dtype=torch.bool, device=players.device)
-    probability = torch.rand(players.shape[0], 1, device=players.device, generator=generator)
-    mask = torch.rand(players.shape[0], 44, device=players.device, generator=generator) < probability
-    for name, columns in ENTITY_MASK_SLICES.items():
-        if name not in selected:
-            mask[:, columns] = False
+    # Each frame draws independent probabilities for each entity type.
+    # Sharing a probability only within a type makes its hidden count uniform.
+    probs = torch.rand(players.shape[0], len(ENTITY_MASK_SLICES),
+                       device=players.device, generator=generator)
+    draws = torch.rand(players.shape[0], 44, device=players.device, generator=generator)
+    mask = torch.zeros_like(draws, dtype=torch.bool)
+    for i, (name, columns) in enumerate(ENTITY_MASK_SLICES.items()):
+        if name in selected:
+            mask[:, columns] = draws[:, columns] < probs[:, i:i + 1]
     mask[:, 1:7] &= _present_players(players)
     return mask
 
@@ -750,7 +778,7 @@ class LGPSTransformer(nn.Module):
             LGPSAgent(7, config.d_model)
             if "small_boosts" in self.model_entities else None
         )
-        # Context is encoded separately and is never inserted into the entity axis.
+        # Context uses a dedicated encoder and needs no spatial type or team embedding.
         self.context_token = (
             LGPSAgent(len(CONTEXT_FEATURES), config.d_model)
             if "context" in self.model_entities else None
@@ -800,9 +828,9 @@ class LGPSTransformer(nn.Module):
         )
 
         self.head = nn.Sequential(
-            nn.LayerNorm(config.d_model * 2),
+            nn.LayerNorm(config.d_model),
             nn.Linear(
-                config.d_model * 2,
+                config.d_model,
                 config.d_model,
             ),
             nn.GELU(),
@@ -841,11 +869,15 @@ class LGPSTransformer(nn.Module):
         # One learned vector per encoder. Players share a vector across both teams.
         mask_types = torch.tensor([0] + [1] * 6 + [2] * 2 + [3] * 6 + [4] * 28)
         self.register_buffer('mask_types', mask_types[entity_indices], persistent=False)
-        # Mask vectors are learned for the five attention entity types only.
-        # Game context is concatenated after attention and is omitted entirely
-        # when masked.
         self.mask_embedding = nn.Embedding(5, config.d_model)
         self.mask_norm = nn.LayerNorm(config.d_model, elementwise_affine=False)
+        # Initialize shared parameters identically for paired seeded runs.
+        if config.readout == "ball":
+            if "ball" not in self.model_entities:
+                raise ValueError("Ball readout requires the ball token")
+            self.pool = None
+        elif config.readout != "pool":
+            raise ValueError("readout must be 'pool' or 'ball'")
 
     def encode_streams(self, ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams,
                        hidden=None):
@@ -884,7 +916,8 @@ class LGPSTransformer(nn.Module):
         return streams + self.type_embedding(entity_types)[None] + self.team_embedding(entity_teams)
 
     def forward(self, ball, players, goals, entity_types, entity_teams, game_context,
-                big_boosts=None, small_boosts=None, return_aux=False, entity_mask=None):
+                big_boosts=None, small_boosts=None, return_aux=False, entity_mask=None,
+                player_history=None, return_players=False):
         if entity_types.ndim == 2:
             entity_types = entity_types[0]
 
@@ -911,12 +944,27 @@ class LGPSTransformer(nn.Module):
         else:
             raise ValueError("entity_teams must have shape (entities,) or (batch, entities)")
 
+        # Shared boundary for cached training batches, inference and exported models.
+        ball = canonicalize_orientation(ball)
+        players = canonicalize_orientation(players)
+        if entity_mask is not None and (entity_mask.dtype != torch.bool or entity_mask.shape != (batch, 44)):
+            raise ValueError("entity_mask must be a boolean tensor of shape (batch, 44)")
+        order = None
+        if self.training and not return_players and "players" in self.model_entities:
+            players, entity_teams, entity_mask, order = shuffle_player_slots(
+                players, entity_teams, entity_mask, int("ball" in self.model_entities)
+            )
+        if self.blocks[0].attention.capture_attention and "players" in self.model_entities:
+            indices = torch.arange(entity_count, device=players.device).expand(batch, -1)
+            if order is not None:
+                start = int("ball" in self.model_entities)
+                indices = indices.clone()
+                indices[:, start:start + 6] = order.argsort(dim=1) + start
+            self.diagnostic_indices = indices
+
         # Remove raw state before encoding and nearest-player selection.
         hidden = None
         if entity_mask is not None:
-            if entity_mask.dtype != torch.bool or entity_mask.shape != (batch, 44):
-                raise ValueError("entity_mask must be a boolean tensor of shape (batch, 44)")
-
             # Explicit masks may cover padded roster slots in smaller playlists.
             entity_mask = entity_mask.clone()
             entity_mask[:, 1:7] &= _present_players(players)
@@ -935,6 +983,12 @@ class LGPSTransformer(nn.Module):
         current = self.encode_streams(
             ball, players, goals, big_boosts, small_boosts, entity_types, entity_teams, hidden,
         )
+        if player_history is not None:
+            # A masked coalition member must also lose its entire history.
+            if entity_mask is not None:
+                player_history = player_history.masked_fill(entity_mask[:, 1:7, None], 0)
+            current = current.index_add(1, self.player_entity_positions.to(current.device),
+                                        player_history.to(current.dtype))
         current_boosts = None if big_boosts is None and small_boosts is None else torch.cat(
             tuple(value for value in (big_boosts, small_boosts) if value is not None), dim=1)
 
@@ -965,6 +1019,17 @@ class LGPSTransformer(nn.Module):
                 batch, entity_count, entity_count, device=ball.device, dtype=torch.bool
             )
 
+        # Context participates in attention but has no physical geometry.
+        mask_context = self.context_token is not None and entity_mask is not None
+        if self.context_token is not None:
+            context = self.context_token(game_context.float() / self.context_scale)
+            current = torch.cat((current, context.unsqueeze(1)), dim=1)
+            active = allowed.any(dim=-1)
+            visible = (~entity_mask[:, 43:44] if mask_context
+                       else torch.ones_like(active[:, :1]))
+            allowed = torch.cat((allowed, (active & visible).unsqueeze(-1)), dim=2)
+            allowed = torch.cat((allowed, torch.cat((active, visible), dim=1).unsqueeze(1)), dim=1)
+
         types = F.one_hot(entity_types, num_classes=4).float().expand(batch, -1, -1)
         teams = F.one_hot(entity_teams, num_classes=3).float()
         role_ids = torch.where(entity_types == 0, 0, torch.where(entity_types == 1, 1 + entity_teams,
@@ -972,39 +1037,49 @@ class LGPSTransformer(nn.Module):
         roles = F.one_hot(role_ids, num_classes=6).float()
         loop_index = 0
 
+        # Zero displacement has a learned, nonzero projection. Suppress the
+        # projected bias on both directions of every hidden physical edge.
+        hidden_edges = None
+        if hidden is not None and geometry is not None:
+            hidden_edges = (hidden[:, :, None] | hidden[:, None, :]).unsqueeze(-1)
+
         for block in self.blocks:
             static_geometry_bias = (
                 block.attention.static_geometry_bias(geometry, pad_geometry, self.core_count)
                 if self.config.attention_mode == "relational" else None
             )
 
+            if static_geometry_bias is not None and hidden_edges is not None:
+                static_geometry_bias = static_geometry_bias.masked_fill(hidden_edges, 0.0)
+            if static_geometry_bias is not None and self.context_token is not None:
+                static_geometry_bias = F.pad(static_geometry_bias, (0, 0, 0, 1, 0, 1))
+
             for _ in range(self.loops_per_block):
                 state = current + self.loop_embeddings[loop_index].view(1, 1, -1)
                 current = block(state, geometry, types, teams, roles, pad_geometry, allowed,
-                                self.core_count, static_geometry_bias)
+                                self.core_count, static_geometry_bias, mask_standard=mask_context)
                 loop_index += 1
 
         shared = current[:, :self.core_count]
-        pooled = self.pool(shared)
-        context = (self.context_token(game_context.float() / self.context_scale) if "context" in self.model_entities
-                   else current.new_zeros(batch, self.config.d_model))
-
-        if entity_mask is not None and "context" in self.model_entities:
-            context = context.masked_fill(entity_mask[:, 43, None], 0.0)
-
-        logits = self.head(torch.cat((pooled, context), dim=-1))
+        if return_players:
+            return shared.index_select(1, self.player_entity_positions.to(shared.device))
+        pooled = shared[:, 0] if self.pool is None else self.pool(shared)
+        logits = self.head(pooled)
 
         if return_aux and self.aux_tasks:
             positions = self.player_entity_positions.to(shared.device)
             player_streams = shared.index_select(1, positions)
-            auxiliary_context = pooled + context
             auxiliary = {}
 
             if LGPSBallStateAux in self.aux_tasks:
-                auxiliary.update(self.ball_state_aux(auxiliary_context))
+                auxiliary.update(self.ball_state_aux(pooled))
 
             if LGPSNextTouchAux in self.aux_tasks:
-                auxiliary['next_touch'] = self.next_touch_aux(player_streams, auxiliary_context)
+                # Next-touch labels refer to the source roster, even across future frames.
+                if order is not None:
+                    inverse = order.argsort(dim=1)
+                    player_streams = player_streams.gather(1, inverse.unsqueeze(-1).expand_as(player_streams))
+                auxiliary['next_touch'] = self.next_touch_aux(player_streams, pooled)
 
             return logits, auxiliary, shared
 

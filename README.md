@@ -10,18 +10,23 @@ Rocket League replays collected from the following seasons and parsed with the [
 - 2024
 - 2025
 
+Testing Data:
+Rocket League replays collected from the following seasons and parsed with the [AnalyzeRL Boxcars library](https://pypi.org/project/analyzerl-boxcars):
+- 2026
+
 Replay Files were collected from the following sources:
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-x-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2021-22-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2022-23-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2024-replays
 - https://www.kaggle.com/datasets/dster/rocket-league-rlcs-season-2025-replays
+- https://ballchasing.com
 
 ## [Latent Goal-Probability State](https://www.kaggle.com/models/owensingh38/latent-goal-probability-state)
 
 ### Estimating the latent quantification of the current momentum of Rocket League matches by frame.
 
-Given high-resolution information on the position of a Rocket  League replay frame in play that occurs in between goals, how accurately can we identify its "latent goal-probability state"; that is, the underlying probabilities of one or neither team scoring within some period of time that describe the current "momentum" of the game.
+Given high-resolution information on the position of a Rocket  League replay frame in play that occurs in between goals, how accurately can we identify its "latent goal-probability state"; that is, the underlying probabilities of one or neither team scoring within the next 10 seconds that describe the current "momentum" of the game.
 
 Outputs from replay parsing yield data in 30 frames per second, or 30hz.  For each replay in these seasons, the full replay frames dataset is first downsampled into 10hz (hinged on the frames directly before a goal is scored) and then is reduced into mid-play frame states only.
 
@@ -106,47 +111,17 @@ LGPSTransformer(
       )
     )
   )
-  (pool): LearnedQueryPooling(
-    (norm): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
-    (attention): MultiheadAttention(
-      (out_proj): NonDynamicallyQuantizableLinear(in_features=128, out_features=128, bias=True)
-    )
-  )
+  (pool): None
   (head): Sequential(
-    (0): LayerNorm((256,), eps=1e-05, elementwise_affine=True)
-    (1): Linear(in_features=256, out_features=128, bias=True)
+    (0): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
+    (1): Linear(in_features=128, out_features=128, bias=True)
     (2): GELU(approximate='none')
     (3): Dropout(p=0.05, inplace=False)
     (4): Linear(in_features=128, out_features=21, bias=True)
   )
   (ball_state_aux): LGPSBallStateAux(
     (feedback_projection): Linear(in_features=13, out_features=128, bias=False)
-    (heads): ModuleDict(
-      (1): Sequential(
-        (0): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
-        (1): Linear(in_features=128, out_features=128, bias=True)
-        (2): GELU(approximate='none')
-        (3): Linear(in_features=128, out_features=13, bias=True)
-      )
-      (5): Sequential(
-        (0): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
-        (1): Linear(in_features=128, out_features=128, bias=True)
-        (2): GELU(approximate='none')
-        (3): Linear(in_features=128, out_features=13, bias=True)
-      )
-      (10): Sequential(
-        (0): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
-        (1): Linear(in_features=128, out_features=128, bias=True)
-        (2): GELU(approximate='none')
-        (3): Linear(in_features=128, out_features=13, bias=True)
-      )
-      (20): Sequential(
-        (0): LayerNorm((128,), eps=1e-05, elementwise_affine=True)
-        (1): Linear(in_features=128, out_features=128, bias=True)
-        (2): GELU(approximate='none')
-        (3): Linear(in_features=128, out_features=13, bias=True)
-      )
-    )
+    (heads): ModuleDict()
   )
   (next_touch_aux): LGPSNextTouchAux(
     (player_score): Linear(in_features=128, out_features=1, bias=True)
@@ -160,21 +135,29 @@ LGPSTransformer(
 
 ### Results 
 
-Model Metrics, Epoch 10 Validation
-- Log Loss (Collapsed, Three-Way): 0.343071
-- Brier Score (Collapsed, Three-Way): 0.169470
-- Macro ROC-AUC: 0.760736
-- Macro PR-AUC: 0.555550
+Model Metrics, Out-Of-Sample Testing Data:
+- Log Loss (Collapsed, Three-Way): 0.340483
+- Brier Score (Collapsed, Three-Way): 0.168426
+- Macro ROC-AUC: 0.763750
+- Macro PR-AUC: 0.553662
 
 ![LGPS Calibration](results/lgps/lgps_calibration.png)
 ![LGPS ROC-AUC](results/lgps/lgps_roc_auc.png)
 ![LGPS PR-AUC](results/lgps/lgps_pr_auc.png)
 ![LGPS Probability Distribution](results/lgps/lgps_probability_distribution.png)
 
+### Training Configuration
+
+The exact model configuration used for the demonstrated run in this repository is written in ```lgps/config.py```.
+
 ### Example Inference
 
 ```python
+import torch
 from analyzerl_boxcars import parse_replay
+from lgps.dataset import LGPSEntityTokenizer
+from lgps.model import LGPSTransformer, lgps_checkpoint_config, load_lgps_checkpoint, load_lgps_weights
+from lgps.targets import collapse_probabilities
 
 REPLAY = "data/frames/game.replay"
 CHECKPOINT = "data/models/lgps/lgps_transformer.pt"
@@ -183,16 +166,15 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 frames = parse_replay(REPLAY, event_tagging=False)
 
-checkpoint = torch.load(CHECKPOINT, map_location=device, weights_only=False)
+checkpoint = load_lgps_checkpoint(CHECKPOINT, map_location=device)
 
-model_config = LGPSModelConfig(**checkpoint["model_config"])
-model = create_model(model_config, train_config).to(device).eval(); 
+model_config, state = lgps_checkpoint_config(checkpoint)
+model = LGPSTransformer(model_config).to(device).eval()
 
-model.load_state_dict({k.removeprefix("_orig_mod."): v for k, v in 
-checkpoint["model_state_dict"].items()})
+load_lgps_weights(model, state)
 
 batch = {key: value.to(device) for key, value in 
-EntityTokenizer(model_entities=model_config.model_entities)(frames).items()}
+LGPSEntityTokenizer(model_entities=model_config.model_entities)(frames).items()}
 
 with torch.inference_mode():
     logits = model(batch["ball"], batch["players"], batch["goals"], batch["entity_types"], batch["entity_teams"], batch["game_context"], batch.get("big_boosts"), batch.get("small_boosts"))

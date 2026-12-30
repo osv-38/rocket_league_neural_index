@@ -158,12 +158,6 @@ def _model_inputs(frame: pl.DataFrame, names: tuple[str, ...], model_entities=No
         goals = np.broadcast_to(np.stack((BLUE_GOAL, ORANGE_GOAL)),
                                 (count, 2, len(GOAL_FEATURES))).copy()
 
-        if "_rotate_180" in frame.columns:
-            signs = np.where(frame["_rotate_180"].fill_null(False).to_numpy()[:, None, None],
-                             (-1.0, -1.0, 1.0), (1.0, 1.0, 1.0)).astype(np.float32)
-            goals[..., :3] *= signs
-            goals[..., 6:9] *= signs
-
     context = take(len(CONTEXT_FEATURES))
     boost_values = take(len(BIG_BOOST_COLUMNS)).reshape(count, 6, len(BOOST_FEATURES)) if big_boosts else None
     small_values = take(len(SMALL_BOOST_COLUMNS)).reshape(count, 28, len(BOOST_FEATURES)) if small_boosts else None
@@ -385,11 +379,10 @@ def _entity_mask(players, model_entities, entity_masking, generator):
 
 def predict_lgps_probabilities(frame, model, *, batch_size=512, entity_masking=None,
                                generator=None):
-    """Mask native LGPS entities with group names, boolean rows, or sampled masks.
-
-    Group names and boolean rows apply a fixed mask. Pass a generator with group names
-    to sample training-style random masks instead.
-    """
+    # Mask native LGPS entities with group names, boolean rows, or sampled masks.
+    #
+    # Group names and boolean rows apply a fixed mask. Pass a generator with group names
+    # to sample training-style random masks instead.
     import torch
 
     if batch_size < 1:
@@ -404,8 +397,13 @@ def predict_lgps_probabilities(frame, model, *, batch_size=512, entity_masking=N
     if mask is not None:
         tensors['entity_mask'] = mask
 
-    logits = np.concatenate([_native_lgps_logits(model, tensors, start, start + batch_size, 'fp32')
-                             for start in range(0, frame.height, batch_size)])
+    training = model.training
+    try:
+        model.eval()
+        logits = np.concatenate([_native_lgps_logits(model, tensors, start, start + batch_size, 'fp32')
+                                 for start in range(0, frame.height, batch_size)])
+    finally:
+        model.train(training)
     config = model.config
     return _probabilities(logits, config.targets_per_team, config.horizon_seconds, config.two_way_prediction)
 
@@ -415,11 +413,10 @@ def apply_lgps(path: str | Path, model_path: str | Path = MODEL_PATH,
                threads: int | None = None, device: str = "cpu",
                precision: str = "fp32", sample_rate: float | None = None,
                entity_masking=None, generator=None) -> list[Path]:
-    """Mask LGPS entities with group names, boolean rows, a callback, or sampled masks.
-
-    Group names and boolean rows apply a fixed mask. Pass a generator with group names
-    to sample training-style random masks instead.
-    """
+    # Mask LGPS entities with group names, boolean rows, a callback, or sampled masks.
+    #
+    # Group names and boolean rows apply a fixed mask. Pass a generator with group names
+    # to sample training-style random masks instead.
     path = Path(path)
     path = path.expanduser().resolve()
     model_path = Path(model_path).expanduser().resolve()

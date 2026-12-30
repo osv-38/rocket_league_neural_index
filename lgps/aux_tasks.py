@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from shared import BALL_FEATURES, PLAYER_FEATURES, PLAYER_SLOTS, SOURCE_HZ, valid_sample_steps
+from shared import BALL_FEATURES, PLAYER_SLOTS, SOURCE_HZ, valid_sample_steps
 
 
 def _masked_mean(values, valid):
@@ -150,10 +150,13 @@ def _future_rows(frame, indices, future_frames, sample_rate):
     return future
 
 
-def _active_player_rows(frame):
+def _active_player_rows(frame, roster):
     active = []
 
-    for slot in PLAYER_SLOTS:
+    for slot in roster:
+        if slot is None:
+            active.append(np.zeros(frame.height, dtype=bool))
+            continue
         on_field = frame[f'player_{slot}_on_field'].to_numpy()
         demoed = frame[f'player_{slot}_demoed'].to_numpy()
         active.append(
@@ -164,7 +167,7 @@ def _active_player_rows(frame):
     return np.stack(active, axis=1)
 
 
-def build_aux_targets(frame, indices, aux_tasks, sample_rate):
+def build_aux_targets(frame, indices, aux_tasks, sample_rate, *, roster=PLAYER_SLOTS):
     indices = np.asarray(indices, dtype=np.int64)
     result = {}
     ball_settings = aux_tasks.get(LGPSBallStateAux)
@@ -175,7 +178,7 @@ def build_aux_targets(frame, indices, aux_tasks, sample_rate):
         selected = np.maximum(future, 0)
         valid = future >= 0
         ball = frame.select(BALL_FEATURES).to_numpy().astype(np.float32)
-        ball_targets = ball[selected].copy()
+        ball_targets = ball[selected]
         ball_targets[~valid] = np.nan
         result['aux_ball_targets'] = torch.from_numpy(ball_targets)
 
@@ -183,13 +186,20 @@ def build_aux_targets(frame, indices, aux_tasks, sample_rate):
         if '_next_touch_slot' in frame.columns and '_next_touch_seconds' in frame.columns:
             next_slot = frame['_next_touch_slot'].to_numpy().astype(np.int64)
             next_seconds = frame['_next_touch_seconds'].to_numpy().astype(np.float32)
+            if roster != PLAYER_SLOTS:
+                # Cached touches index source columns from zero, before roster padding.
+                mapped = np.full_like(next_slot, -1)
+                for index, slot in enumerate(roster):
+                    if slot is not None:
+                        mapped[next_slot == slot - 1] = index
+                next_slot = mapped
 
             if '_source_time' in frame.columns:
                 source_time = frame['_source_time'].to_numpy().astype(np.float64, copy=False)
                 replay = frame['replay_id'].to_numpy()
                 stint_column = 'stint_id' if 'stint_id' in frame.columns else '_window_id'
                 stints = frame[stint_column].to_numpy()
-                active = _active_player_rows(frame)
+                active = _active_player_rows(frame, roster)
                 group_start = np.r_[True,
                     (replay[1:] != replay[:-1]) | (stints[1:] != stints[:-1])]
                 group_id = np.cumsum(group_start, dtype=np.int64) - 1
@@ -219,10 +229,12 @@ def build_aux_targets(frame, indices, aux_tasks, sample_rate):
                     next_slot[group_rows[invalid]] = -1
                     next_seconds[group_rows[invalid]] = np.nan
         else:
-            contact = frame.select(tuple(f'player_{slot}_touching_ball' for slot in PLAYER_SLOTS))
-            contact = contact.to_numpy().astype(np.float32, copy=False)
+            contact = np.column_stack([
+                frame[f'player_{slot}_touching_ball'].to_numpy() if slot is not None
+                else np.zeros(frame.height, dtype=np.float32) for slot in roster
+            ]).astype(np.float32, copy=False)
             contact = np.isfinite(contact) & (contact > 0.5)
-            active = _active_player_rows(frame)
+            active = _active_player_rows(frame, roster)
             contact &= active
             touching = np.where(contact.sum(axis=1) == 1, contact.argmax(axis=1), -1)
             source_time = frame['_source_time'].to_numpy().astype(np.float64, copy=False)

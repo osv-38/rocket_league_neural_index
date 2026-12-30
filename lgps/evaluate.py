@@ -619,16 +619,19 @@ class LGPSResults:
         figure, axis = plt.subplots(figsize=(10, 6))
 
         for index, (name, color) in enumerate(zip(names, colors)):
-            axis.hist(
-                probabilities[:, index],
-                bins=25,
-                range=(0.0, 1.0),
+            counts, edges = np.histogram(probabilities[:, index], bins=25, range=(0.0, 1.0))
+            axis.bar(
+                edges[:-1],
+                counts * (100.0 / len(probabilities)),
+                width=np.diff(edges),
+                align="edge",
                 alpha=0.45,
                 color=color,
                 label=name,
             )
 
-        axis.set(title="LGPS Probability Distribution", xlabel="Predicted Probability", ylabel="Frames")
+        axis.set(title="LGPS Probability Distribution", xlabel="Predicted Probability",
+                 ylabel="Percentage of Frames", ylim=(0, 100), yticks=range(0, 101, 20))
         axis.legend()
         axis.grid(alpha=0.2)
         figure.tight_layout()

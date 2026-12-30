@@ -1,9 +1,9 @@
-//! Coalition computation binary for the Rocket League Neural Index.
-//!
-//! The binary reads one JSON request from standard input and writes one JSON
-//! response to standard output. It prepares frame intervals, coalition designs,
-//! Shapley contributions, goal contributions, and RLNI summaries.
-//! Large language model inference stays in the Python caller.
+// Coalition computation binary for the Rocket League Neural Index.
+//
+// The binary reads one JSON request from standard input and writes one JSON
+// response to standard output. It prepares frame intervals, coalition designs,
+// Shapley contributions, goal contributions, and RLNI summaries.
+// LGPS inference stays in the Python caller.
 
 use std::backtrace::Backtrace;
 use std::fmt::{self, Display, Formatter};
@@ -18,29 +18,29 @@ mod scoring;
 
 use coalitions::{CoalitionDesign, CoalitionError, DecompositionMode, PlayerCount};
 use scoring::{
-    GoalHorizon, IntervalInput, RosterAccumulator, RosterOutput, ScoringError, Team,
-    compute_intervals, segment_ids,
+    IntervalInput, RosterAccumulator, RosterOutput, ScoringError, Team, compute_intervals,
+    segment_ids, validate_horizon,
 };
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
-/// Application-level error kinds with upstream causes.
+// Application-level error kinds with upstream causes.
 #[derive(Debug)]
 enum AppErrorKind {
-    /// Standard input or output failed.
+    // Standard input or output failed.
     Io(io::Error),
-    /// JSON parsing or serialization failed.
+    // JSON parsing or serialization failed.
     Json(serde_json::Error),
-    /// Coalition validation or calculation failed.
+    // Coalition validation or calculation failed.
     Coalition(CoalitionError),
-    /// Scoring validation or calculation failed.
+    // Scoring validation or calculation failed.
     Scoring(ScoringError),
-    /// Request sequence or request field violated the protocol.
+    // Request sequence or request field violated the protocol.
     Protocol(String),
 }
 
-/// Application-level error with context and a captured backtrace.
+// Application-level error with context and a captured backtrace.
 #[derive(Debug)]
 struct AppError {
     kind: Box<AppErrorKind>,
@@ -113,7 +113,7 @@ impl From<ScoringError> for AppError {
     }
 }
 
-/// Inputs needed to prepare and score one roster.
+// Inputs needed to prepare and score one roster.
 #[derive(Debug, Deserialize)]
 struct PrepareRequest {
     players: u32,
@@ -140,13 +140,15 @@ struct PrepareRequest {
     segment: i64,
 }
 
-/// One JSON request sent by the Python caller.
+// One JSON request sent by the Python caller.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
-    /// Prepare intervals, segments, and batch plans for one roster.
-    Prepare { request: Box<PrepareRequest> },
-    /// Compute all outputs from one roster request and all prediction arrays.
+    // Prepare intervals, segments, and batch plans for one roster.
+    Prepare {
+        request: Box<PrepareRequest>,
+    },
+    // Compute all outputs from one roster request and all prediction arrays.
     Compute {
         request: Box<PrepareRequest>,
         boundary_predictions: Vec<f64>,
@@ -154,7 +156,7 @@ enum Request {
     },
 }
 
-/// Response for a roster preparation request.
+// Response for a roster preparation request.
 #[derive(Debug, Serialize)]
 struct PrepareResponse {
     ok: bool,
@@ -167,7 +169,7 @@ struct PrepareResponse {
     batches: Vec<Vec<usize>>,
 }
 
-/// Wire frame arrays for one player.
+// Wire frame arrays for one player.
 #[derive(Debug, Serialize)]
 struct PlayerWire {
     added: Vec<f64>,
@@ -176,7 +178,7 @@ struct PlayerWire {
     channels: Vec<f64>,
 }
 
-/// Response for a compute request; non-finite values serialize as null.
+// Response for a compute request; non-finite values serialize as null.
 #[derive(Debug, Serialize)]
 struct FinishResponse {
     ok: bool,
@@ -185,7 +187,7 @@ struct FinishResponse {
     players: Vec<PlayerWire>,
 }
 
-/// One response written to the Python caller.
+// One response written to the Python caller.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Response {
@@ -193,7 +195,7 @@ enum Response {
     Finish(FinishResponse),
 }
 
-/// Convert computed outputs into the wire finish response.
+// Convert computed outputs into the wire finish response.
 fn finish_response(output: RosterOutput) -> FinishResponse {
     let players = output
         .players
@@ -214,7 +216,7 @@ fn finish_response(output: RosterOutput) -> FinishResponse {
     }
 }
 
-/// One roster scoring plan and its accumulator.
+// One roster scoring plan and its accumulator.
 #[derive(Debug)]
 struct Session {
     accumulator: RosterAccumulator,
@@ -226,7 +228,7 @@ struct Session {
 }
 
 impl Session {
-    /// Prepare a session and its protocol response from request inputs.
+    // Prepare a session and its protocol response from request inputs.
     fn prepare(request: PrepareRequest) -> Result<(Self, PrepareResponse), AppError> {
         if request.frame_batch_size == 0 {
             return Err(AppError::protocol("frame_batch_size must be positive"));
@@ -240,7 +242,7 @@ impl Session {
             .copied()
             .map(Team::from_index)
             .collect::<Result<Vec<_>, ScoringError>>()?;
-        let horizon = GoalHorizon::from_option(request.horizon)?;
+        validate_horizon(request.horizon)?;
         let interval_input = IntervalInput {
             ticks: &request.ticks,
             sample_ticks: request.sample_ticks.as_deref(),
@@ -256,7 +258,7 @@ impl Session {
             .chunks(request.frame_batch_size)
             .map(<[usize]>::to_vec)
             .collect();
-        let accumulator = RosterAccumulator::new(intervals.frame_count(), design, teams, horizon)?;
+        let accumulator = RosterAccumulator::new(intervals.frame_count(), design, teams)?;
         let response = PrepareResponse {
             ok: true,
             seconds: intervals.seconds().to_vec(),
@@ -279,14 +281,14 @@ impl Session {
         Ok((session, response))
     }
 
-    /// Store boundary predictions for this roster.
+    // Store boundary predictions for this roster.
     fn submit_boundary(&mut self, predictions: &[f64]) -> Result<(), AppError> {
         self.accumulator
             .add_boundary(&self.boundary_frames, predictions)?;
         Ok(())
     }
 
-    /// Store predictions for one expected batch.
+    // Store predictions for one expected batch.
     fn submit_batch(&mut self, batch_index: usize, predictions: &[f64]) -> Result<(), AppError> {
         if batch_index != self.next_batch {
             return Err(AppError::protocol(format!(
@@ -304,7 +306,7 @@ impl Session {
         Ok(())
     }
 
-    /// Finish the session after all batches have been submitted.
+    // Finish the session after all batches have been submitted.
     fn finish(self) -> Result<RosterOutput, AppError> {
         if self.next_batch != self.batches.len() {
             return Err(AppError::protocol(format!(
@@ -317,7 +319,7 @@ impl Session {
         Ok(self.accumulator.finish(&self.breaks)?)
     }
 
-    /// Score one roster from boundary and concatenated batch predictions.
+    // Score one roster from boundary and concatenated batch predictions.
     fn compute(
         mut self,
         boundary_predictions: &[f64],
@@ -361,7 +363,7 @@ impl Session {
     }
 }
 
-/// Handle one decoded request.
+// Handle one decoded request.
 fn handle_request(request: Request) -> Result<Response, AppError> {
     match request {
         Request::Prepare { request } => {
@@ -380,7 +382,7 @@ fn handle_request(request: Request) -> Result<Response, AppError> {
     }
 }
 
-/// Read one JSON request, compute its response, and write it to standard output.
+// Read one JSON request, compute its response, and write it to standard output.
 fn run() -> Result<(), AppError> {
     let mut input = String::new();
     io::stdin().lock().read_to_string(&mut input)?;
@@ -483,6 +485,26 @@ mod tests {
         assert!(json["players"][0]["added"][1].is_number());
         assert!(json["players"][0].get("summary").is_none());
         assert!(json["observed"][0].is_number());
+    }
+
+    #[test]
+    fn preserves_time_weighted_contributions() {
+        let player = scoring::PlayerOutput {
+            added: vec![0., 0.05, 0.1],
+            lost: vec![0., 0.01, 0.02],
+            net: vec![0., 0.04, 0.08],
+            channels: vec![],
+        };
+        let output = RosterOutput {
+            players: vec![player],
+            observed: vec![],
+            delta: vec![],
+        };
+        let result = finish_response(output);
+        let p = &result.players[0];
+        assert_eq!(p.net, [0., 0.04, 0.08]);
+        assert_eq!(p.added, [0., 0.05, 0.1]);
+        assert_eq!(p.lost, [0., 0.01, 0.02]);
     }
 
     #[test]

@@ -305,13 +305,7 @@ class LGPSTrainer:
         for optimizer in self.optimizers:
             optimizer.zero_grad(set_to_none=True)
 
-    def optimizer_step(self, examples):
-        correction = self.effective_batch_size / examples
-
-        for parameter in self.model.parameters():
-            if parameter.grad is not None:
-                parameter.grad.mul_(correction)
-
+    def optimizer_step(self):
         if self.scaler.is_enabled():
             for optimizer in self.optimizers:
                 self.scaler.unscale_(optimizer)
@@ -322,10 +316,13 @@ class LGPSTrainer:
         )
 
         if self.scaler.is_enabled():
-            # GradScaler skips non-finite gradients and adjusts the FP16 scale.
-            for optimizer in self.optimizers:
-                self.scaler.step(optimizer)
+            # GradScaler checks optimizers independently. After global clipping
+            # an overflow in either group must skip the entire Hybrid update.
+            if torch.isfinite(gradient_norm):
+                for optimizer in self.optimizers:
+                    self.scaler.step(optimizer)
 
+            # unscale_ recorded overflow for both groups, even on a skipped step.
             self.scaler.update()
         elif torch.isfinite(gradient_norm):
             for optimizer in self.optimizers:
@@ -471,6 +468,9 @@ class LGPSTrainer:
         return losses
 
     def train_epoch(self, epoch):
+        dataset = getattr(self.train_loader, "dataset", None)
+        if hasattr(dataset, "set_epoch"):
+            dataset.set_epoch(epoch)
         self.model.train()
         metrics = LGPSTrainingMetrics(
             self.device, self.model_config.targets_per_team, self.model_config.horizon_seconds,
@@ -481,7 +481,6 @@ class LGPSTrainer:
         self.context.print(f"Epoch {epoch}/{self.config.epochs} | training started")
         self.zero_grad()
         gradient_norm = torch.zeros((), device=self.device)
-        accumulated_examples = 0
         epoch_examples_seen = 0
 
         for batch_index, (batch, local_count, global_count, is_last, data_wait,
@@ -511,7 +510,6 @@ class LGPSTrainer:
                         batch["aux_next_touch_slot"], -1,
                     )
 
-            accumulated_examples += global_count
             sync_context = (
                 self.model.no_sync()
                 if self.context.is_distributed and not is_last
@@ -537,6 +535,8 @@ class LGPSTrainer:
                         )
                         if self.aux_task_names else (primary_loss, {})
                     )
+                    # DDP averages across ranks. Normalize once by the actual
+                    # global group size, including an incomplete final group.
                     scaled_loss = loss * (
                         local_count * self.context.world_size / max(group_global_count, 1)
                     )
@@ -544,8 +544,7 @@ class LGPSTrainer:
                 self.scaler.scale(scaled_loss).backward()
 
             if is_last:
-                gradient_norm = self.optimizer_step(accumulated_examples)
-                accumulated_examples = 0
+                gradient_norm = self.optimizer_step()
 
             if local_count:
                 metrics.update(loss, logits, batch["collapsed_targets"], primary_loss)
@@ -628,9 +627,6 @@ class LGPSTrainer:
                 )
                 last_log_time = now
 
-        if accumulated_examples:
-            gradient_norm = self.optimizer_step(accumulated_examples)
-
         result = metrics.compute()
         elapsed = time.perf_counter() - start_time
         self.context.print(
@@ -678,6 +674,8 @@ class LGPSTrainer:
             raise ValueError("Resume checkpoint model config does not match this run")
 
         saved_config = dict(state["train_config"])
+        saved_config.setdefault("random_augmentation", True)
+        saved_config.setdefault("random_team_switching", False)
         # The legacy flag sampled all configured entities, despite its name.
         legacy_enabled = saved_config.pop("player_masking", False)
         selection = saved_config.pop("entity_masking", "all" if legacy_enabled else ())

@@ -52,7 +52,12 @@ def build_optimizers(model, config, device, *, adamw_modules=()):
         if muon_type is None:
             raise RuntimeError('Hybrid optimizer requires torch.optim.Muon')
 
+        # Match the owning module so head.weight and module.head.weight
+        # (DDP) have the same optimizer. Preserve model parameter order for resumes.
         adamw_ids = {id(parameter) for module in adamw_modules for parameter in module.parameters()}
+        for name, module in model.named_modules():
+            if isinstance(module, torch.nn.Embedding) or name.rsplit('.', 1)[-1] == 'head':
+                adamw_ids.update(id(parameter) for parameter in module.parameters())
         muon_parameters = []
         adamw_parameters = []
 
@@ -60,8 +65,7 @@ def build_optimizers(model, config, device, *, adamw_modules=()):
             if not parameter.requires_grad:
                 continue
 
-            if (parameter.ndim == 2 and parameter_name.endswith('.weight')
-                    and 'embedding' not in parameter_name and '.head.' not in parameter_name
+            if (parameter.ndim == 2 and parameter_name.rsplit('.', 1)[-1] == 'weight'
                     and id(parameter) not in adamw_ids):
                 muon_parameters.append(parameter)
             else:

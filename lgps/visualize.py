@@ -3,7 +3,6 @@ from __future__ import annotations
 import os
 import pathlib
 import re
-from datetime import datetime
 from abc import ABC, abstractmethod
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,6 +21,7 @@ TYPE_COLORS = {
     "goal": "#e9eff7",
     "big_boost": "#ffd166",
     "small_boost": "#a6e3a1",
+    "context": "#9b82ff",
 }
 
 def _frame_source(frames: pl.DataFrame | str | Path, directory: Path) -> Path:
@@ -47,8 +47,7 @@ def _frame_source(frames: pl.DataFrame | str | Path, directory: Path) -> Path:
 def _load_model(model_path: str | Path, device: str, threads: int | None):
     import torch
 
-    from .model import LGPSTransformer, load_lgps_checkpoint, load_lgps_weights
-    from .config import LGPSModelConfig
+    from .model import LGPSTransformer, lgps_checkpoint_config, load_lgps_checkpoint, load_lgps_weights
 
     path = Path(model_path).expanduser().resolve()
 
@@ -80,7 +79,7 @@ def _load_model(model_path: str | Path, device: str, threads: int | None):
     finally:
         pathlib.PosixPath = original_posix_path
 
-    config, state = LGPSModelConfig(**checkpoint["model_config"]), checkpoint["model_state_dict"]
+    config, state = lgps_checkpoint_config(checkpoint)
     aux_tasks = checkpoint.get("train_config", {}).get("aux_tasks")
     model = LGPSTransformer(config, aux_tasks=aux_tasks).to(device).eval()
     load_lgps_weights(model, state, include_aux=bool(aux_tasks))
@@ -190,6 +189,17 @@ def _active_player_slots(frame: pl.DataFrame) -> set[int]:
     }
 
 
+def _roster_attention(model, attention):
+    # Field plots show only spatial entities. Keep their original attention weights.
+    count = len(model.entity_indices)
+    attention = attention[:, :, :count, :count]
+    if "players" not in model.model_entities:
+        return attention
+    indices = model.diagnostic_indices
+    rows = attention.gather(2, indices[:, None, :, None].expand_as(attention))
+    return rows.gather(3, indices[:, None, None, :].expand_as(rows))
+
+
 def _attention_sequence(frame: pl.DataFrame, model, device: str, torch,
                        position_frame: pl.DataFrame | None = None,
                        player_names: dict[int, str] | None = None,
@@ -205,7 +215,7 @@ def _attention_sequence(frame: pl.DataFrame, model, device: str, torch,
 
     def make_attention_hook():
         def capture_attention(module, inputs, output):
-            attention = module.last_attention
+            attention = _roster_attention(model, module.last_attention)
             head_attention_calls.append(
                 attention.detach().to(device="cpu", dtype=torch.float16).numpy()
             )
@@ -626,7 +636,8 @@ class LGPSAttentionGraph(LGPSVisualizer):
             for loop in range(loop_count)
             for head in range(head_count)
         }
-        selected_head = [(min(3, block_count - 1), min(1, loop_count - 1), 0)]
+        # Block 7, loop 1, head 8 tracks changing player interactions in the demo replay.
+        selected_head = [(min(6, block_count - 1), 0, min(7, head_count - 1))]
         current_frame = [0]
 
         def interpolate_head(block, loop, head):
@@ -1215,16 +1226,15 @@ class LGPSOutputHeadWeights(LGPSVisualizer):
         figure, axes = plt.subplots(2, 1, figsize=(34, 22), squeeze=False)
         figure.suptitle(self.title, y=0.995)
         first, final = axes[:, 0]
-        self.heatmap(first, input_weights, "Pooled + Context Projection (Bias In Last Column)",
-                     "Pooled/Context Hidden Dimension + Bias", "Output Hidden Unit")
+        source = "Ball Token" if model.config.readout == "ball" else "Pooled"
+        self.heatmap(first, input_weights, f"{source} Projection (Bias In Last Column)",
+                     f"{source} Hidden Dimension + Bias", "Output Hidden Unit")
         first_positions = list(range(0, input_weights.shape[1] - 1, 32)) + [input_weights.shape[1] - 1]
         first.set_xticks(first_positions, labels=[str(value) for value in first_positions[:-1]] + ["Bias"])
-        first.axvline(model.config.d_model - 0.5, color="#202a35", linewidth=0.8)
-        first.text(model.config.d_model - 0.5, -0.08, "Pooled | Context →", transform=first.get_xaxis_transform(),
-                   ha="center", va="top", fontsize=10)
         self.heatmap(final, output_weights, "Final Goal-Probability Projection (Bias In Last Column)",
                      "Output Hidden Dimension + Bias", "Goal-Probability Output")
-        final.set_yticks(np.arange(len(names)), labels=names, fontsize=11)
+        final.set_yticks(np.arange(len(names)), labels=names,
+                         fontsize=11 if len(names) <= 32 else 6)
         positions = list(range(0, output_weights.shape[1] - 1, 32)) + [output_weights.shape[1] - 1]
         final.set_xticks(positions, labels=[str(value) for value in positions[:-1]] + ["Bias"], fontsize=10)
         figure.subplots_adjust(left=0.13, right=0.99, top=0.94, bottom=0.08, hspace=0.5)
@@ -1275,11 +1285,17 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
     title = "Live Goal Probabilities"
     output_directory = Path(__file__).resolve().parents[1] / "results" / "lgps"
     line_colors = ("#3b9eff", "#ff851f", "#e5e7eb")
-    probability_labels = (
-        "Blue Goal in Next 10 Seconds",
-        "Orange Goal in Next 10 Seconds",
-        "Neither Goal in the Next 10 Seconds",
-    )
+
+    @staticmethod
+    def probability_labels(horizon_seconds=None):
+        if horizon_seconds is None or horizon_seconds == 0:
+            return ("Blue Next Goal", "Orange Next Goal", "Neither Goal")
+
+        return (
+            f"Blue Goal in Next {horizon_seconds:g} Seconds",
+            f"Orange Goal in Next {horizon_seconds:g} Seconds",
+            f"Neither Goal in the Next {horizon_seconds:g} Seconds",
+        )
 
     def metadata_value(self, frame, column_names):
         for column in column_names:
@@ -1322,7 +1338,7 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
 
         return f"{' '.join(parts)} {self.title}"
 
-    def plot_replay(self, replay, replay_id, output_dir, *, show):
+    def plot_replay(self, replay, replay_id, output_dir, *, show, horizon_seconds=None):
         import matplotlib.pyplot as plt
         from matplotlib.ticker import MultipleLocator
 
@@ -1356,7 +1372,7 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
         figure.patch.set_facecolor("#111827")
         axis.set_facecolor("#182235")
 
-        for index, label in enumerate(self.probability_labels):
+        for index, label in enumerate(self.probability_labels(horizon_seconds)):
             axis.plot(elapsed, probabilities[:, index], color=self.line_colors[index],
                       linewidth=1.35, label=label)
 
@@ -1404,6 +1420,14 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
     ):
         output_directory = self.output_directory if output_dir is None else Path(output_dir)
         model_path = Path(model_path).expanduser().resolve()
+        horizon_seconds = None
+
+        if model_path.suffix.lower() == ".pt" and not model_path.name.endswith(".torchscript.pt"):
+            from .model import load_lgps_checkpoint
+
+            checkpoint = load_lgps_checkpoint(model_path, map_location="cpu")
+            horizon_seconds = checkpoint.get("model_config", {}).get("horizon_seconds")
+
         original_posix_path = pathlib.PosixPath
 
         if os.name == "nt":
@@ -1468,6 +1492,7 @@ class LGPSGoalProbabilitiesTimeline(LGPSVisualizer):
                         replay_id = replay.get_column("replay_id")[0]
                         output_paths.append(self.plot_replay(
                             replay, replay_id, output_directory, show=False,
+                            horizon_seconds=horizon_seconds,
                         ))
 
                 if show:
@@ -1512,6 +1537,14 @@ class LGPSSummaryGraph(LGPSVisualizer):
             elif token["kind"] == "player" and token["label"] == "Player":
                 slot = token["index"] - (3 if token["team"] == 1 else 0)
                 token["label"] = f"{(blue_name, orange_name)[token['team']]} Player {slot}"
+        if "context" in model.model_entities:
+            tokens.append({
+                "index": len(tokens),
+                "label": "Context",
+                "kind": "context",
+                "team": 2,
+                "xy": np.zeros(2),
+            })
         return tokens
 
     def draw_arrow(self, figure, start, end, *, color=None, bend=0.0, alpha=0.8, zorder=1):
@@ -1595,6 +1628,8 @@ class LGPSSummaryGraph(LGPSVisualizer):
         )
 
         for token in tokens:
+            if token["kind"] == "context":
+                continue
             position = np.asarray(token["xy"], dtype=np.float64)
             if position.shape[0] < 2 or not np.isfinite(position[:2]).all():
                 continue
@@ -1624,6 +1659,9 @@ class LGPSSummaryGraph(LGPSVisualizer):
 
         retained = []
         for index, token in enumerate(tokens):
+            if token["kind"] == "context":
+                retained.append((index, token))
+                continue
             position = np.asarray(token["xy"], dtype=np.float64)
             if position.shape[0] < 2 or not np.isfinite(position[:2]).all():
                 continue
@@ -1728,6 +1766,8 @@ class LGPSSummaryGraph(LGPSVisualizer):
         figure.canvas.draw()
         to_figure = figure.transFigure.inverted()
         for token, y in zip(tokens, row_centers):
+            if token["kind"] == "context":
+                continue
             position = np.asarray(token["xy"], dtype=np.float64)
             start = to_figure.transform(field_axis.transData.transform(position[:2]))
             color = (TEAM_COLORS[token["team"]]
@@ -1738,30 +1778,18 @@ class LGPSSummaryGraph(LGPSVisualizer):
                 alpha=0.42,
             )
 
-    def draw_context_path(self, figure, scoreboard_artist):
+    def draw_context_path(self, figure, scoreboard_artist, y):
+        # Context is an attention token. Route it from the scoreboard to its
+        # token row; its own Q/K/V arrows then enter attention normally.
         from matplotlib.path import Path as PlotPath
-        from matplotlib.patches import Ellipse, FancyArrowPatch
+        from matplotlib.patches import FancyArrowPatch
 
-        y = 0.075
-        figure.text(0.316, y, "Context", color=self.embedding_color,
-                    ha="right", va="center")
-        for x, radius in ((0.325, 0.0036), (0.371, 0.011)):
-            figure.add_artist(Ellipse(
-                (x, y),
-                width=2 * radius * figure.get_figheight() / figure.get_figwidth(),
-                height=2 * radius,
-                transform=figure.transFigure,
-                facecolor=self.embedding_color,
-                edgecolor=self.background_color,
-                linewidth=0.35,
-                zorder=4,
-            ))
         bbox = scoreboard_artist.get_window_extent(renderer=figure.canvas.get_renderer())
         start = figure.transFigure.inverted().transform(
             (bbox.x1 + 2, bbox.y0 + bbox.height / 2)
         )
         path = PlotPath(
-            (start, (0.210, start[1]), (0.210, 0.030), (0.310, 0.030), (0.322, y)),
+            (start, (0.210, start[1]), (0.210, 0.030), (0.318, 0.030), (0.322, y)),
             (PlotPath.MOVETO, PlotPath.LINETO, PlotPath.LINETO,
              PlotPath.LINETO, PlotPath.LINETO),
         )
@@ -1770,13 +1798,6 @@ class LGPSSummaryGraph(LGPSVisualizer):
             mutation_scale=7, linewidth=0.8, color=self.embedding_color,
             alpha=0.55, zorder=1,
         ))
-        self.draw_arrow(figure, (0.328, y), (0.368, y),
-                        color=self.embedding_color, alpha=0.65)
-        self.draw_curve(
-            figure,
-            (0.372, y), (0.530, 0.010), (0.790, 0.020), (0.895, 0.360),
-            color=self.embedding_color, alpha=0.5, arrow=True, dashed=True,
-        )
 
     def draw_attention_flows(self, figure, row_centers, attention_axis):
         # Use the rendered image transform so each Q arrow lands on its query
@@ -1874,7 +1895,8 @@ class LGPSSummaryGraph(LGPSVisualizer):
 
         self.draw_box(figure, (0.845, 0.350, 0.030, 0.300), edgecolor=self.value_color)
         self.draw_box(figure, (0.895, 0.350, 0.030, 0.300), edgecolor=self.value_color)
-        figure.text(0.860, 0.500, "Query Pool", color=self.value_color,
+        readout = "Ball Token" if model.config.readout == "ball" else "Query Pool"
+        figure.text(0.860, 0.500, readout, color=self.value_color,
                     ha="center", va="center")
         figure.text(0.910, 0.500, "Head", color=self.value_color,
                     ha="center", va="center")
@@ -1894,9 +1916,15 @@ class LGPSSummaryGraph(LGPSVisualizer):
                                     facecolor="none", edgecolor=self.value_color,
                                     linewidth=0.8, zorder=2))
         horizon = model.config.horizon_seconds
-        labels = (f"{team_names[0]} Goal In Next {horizon:g} Seconds",
-                  f"{team_names[1]} Goal In Next {horizon:g} Seconds",
-                  f"Neither Goal in the Next {horizon:g} Seconds")
+
+        if horizon is None or horizon == 0:
+            labels = (f"{team_names[0]} Next Goal",
+                      f"{team_names[1]} Next Goal",
+                      "Neither Goal")
+        else:
+            labels = (f"{team_names[0]} Goal In Next {horizon:g} Seconds",
+                      f"{team_names[1]} Goal In Next {horizon:g} Seconds",
+                      f"Neither Goal in the Next {horizon:g} Seconds")
         for index, (label, probability, color) in enumerate(
             zip(labels, probabilities, self.probability_colors)
         ):
@@ -2081,7 +2109,13 @@ class LGPSSummaryGraph(LGPSVisualizer):
 
                 def capture_attention(module, inputs, output):
                     if not attention_maps:
-                        attention_maps.append(module.last_attention.detach().float().cpu().numpy()[0])
+                        attention = module.last_attention
+                        count = len(model.entity_indices)
+                        order = torch.arange(attention.shape[-1], device=attention.device)
+                        if "players" in model.model_entities:
+                            order[:count] = model.diagnostic_indices[0]
+                        attention = attention[:, :, order, :][:, :, :, order]
+                        attention_maps.append(attention.detach().float().cpu().numpy()[0])
 
                 def capture_hidden(module, inputs, output):
                     if not mlp_hidden:
@@ -2107,6 +2141,13 @@ class LGPSSummaryGraph(LGPSVisualizer):
 
                 if not embedded or not attention_maps or not mlp_hidden or not mlp_output:
                     raise RuntimeError("Could not capture the first transformer block activations")
+                if "players" in model.model_entities:
+                    indices = model.diagnostic_indices[0].cpu().numpy()
+                    order = np.concatenate((
+                        indices, np.arange(len(model.entity_indices), len(embedded[0])),
+                    ))
+                    for captured in (embedded, mlp_hidden, mlp_output):
+                        captured[0] = captured[0][order]
                 stream = torch.from_numpy(embedded[0]).unsqueeze(0).to(device)
                 normalized = first_block.norm1(stream)
                 attention = first_block.attention
@@ -2149,8 +2190,10 @@ class LGPSSummaryGraph(LGPSVisualizer):
                 )
                 self.draw_readout(figure, model, probabilities, team_names)
                 self.draw_arrow(figure, (0.693, 0.50), (0.715, 0.50), color=self.embedding_color)
-                if "context" in model.model_entities:
-                    self.draw_context_path(figure, scoreboard_artist)
+                context_row = next((index for index, token in enumerate(tokens)
+                                    if token["kind"] == "context"), None)
+                if context_row is not None:
+                    self.draw_context_path(figure, scoreboard_artist, float(row_centers[context_row]))
                 output_directory = self.output_directory if output_dir is None else Path(output_dir)
                 output_directory.mkdir(parents=True, exist_ok=True)
                 safe_replay_id = re.sub(r"[^\w.-]+", "_", str(replay_id or source.stem)).strip("._") or "replay"

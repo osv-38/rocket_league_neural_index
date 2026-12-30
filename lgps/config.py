@@ -1,20 +1,19 @@
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 from shared import DATA_DIR, INPUT_DIR, OptimizerName
 from .targets import output_count
-from .aux_tasks import (
-    LGPSBallStateAux, LGPSNextTouchAux,
-)
 
 OUTPUT_DIR = DATA_DIR / "results" / "lgps"
 
 LGPSOptimizer = OptimizerName
+LGPSEntity = Literal["players", "ball", "goals", "big_boosts", "small_boosts", "context", "all"]
 
 @dataclass(frozen=True)
 class LGPSModelConfig:
     d_model: int = 128
     num_heads: int = 8
-    num_blocks: int = 8
+    num_blocks: int = 4
     loops_per_block: int = 1
     ff_dim: int = 256
     expanded_geometry: bool = False
@@ -22,14 +21,15 @@ class LGPSModelConfig:
     dropout: float = 0.05
     targets_per_team: int = 61
     geometric_width: float = 1.0
-    attention_mode: str = "relational"
+    attention_mode: Literal["relational", "standard"] = "relational"
     horizon_seconds: float | None = None
     horizon_max: float = 30.0
     sample_rate: float = 10.0
-    model_entities: str | list[str] | tuple[str, ...] = "all"
+    model_entities: LGPSEntity = "all"
     # Train goal-only outputs: blue and orange scoring buckets, with no
     # neither class or output bucket.
     two_way_prediction: bool = False
+    readout: Literal["pool", "ball"] = "pool"
 
     @property
     def num_outputs(self) -> int:
@@ -44,7 +44,7 @@ class LGPSTrainConfig:
     batch_size: int = 8192
     validation_batch_size: int = 8192
     effective_batch_size: int = 65536
-    epochs: int = 12
+    epochs: int = 10
     optimizer: LGPSOptimizer = "Hybrid"
     learning_rate: float = 3e-4
     muon_learning_rate: float = 2e-2
@@ -62,35 +62,40 @@ class LGPSTrainConfig:
     aux_tasks: tuple[object, ...] | list[object] | None = None
     # Remove rows from stints that finish without either team scoring.
     drop_neither: bool = False
+    # Rotate the field 180 degrees for half of training frames.
+    random_augmentation: bool = True
+    # Independently swap team identities with probability 0.5 per training frame.
+    random_team_switching: bool = True
     store_model_checkpoint: bool = False
-    entity_masking: str | list[str] | tuple[str, ...] | None = "all"
+    entity_masking: LGPSEntity = "all"
 
 @dataclass(frozen=True)
 class LGPSRuntimeConfig:
     device: str = "cuda"
     world_size: int = 2
-    ddp_backend: str = "nccl"
+    ddp_backend: Literal["nccl", "gloo", "mpi", "ucc", "xccl"] = "nccl"
     find_unused_parameters: bool = False
-    amp_policy: str = "auto"
+    amp_policy: Literal["auto", "float16", "bfloat16", "float32"] = "auto"
     data_workers: int = 2
     prefetch_factor: int = 4
     pin_memory: bool = True
     persistent_workers: bool = True
-    compile_mode: str | None = None
+    compile_mode: Literal["default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs"] | None = None
     wandb_project: str | None = None
     wandb_entity: str | None = None
     wandb_run_name: str | None = None
-    wandb_mode: str | None = None
+    wandb_mode: Literal["online", "offline", "disabled", "shared"] | None = None
 
 DEFAULT_MODEL_CONFIG = LGPSModelConfig(
     d_model=128,
     num_heads=8,
-    num_blocks=4,
-    loops_per_block=2,
+    num_blocks=8,
+    loops_per_block=1,
     ff_dim=256,
     expanded_geometry=True,
     pairwise_rank=32,
     dropout=0.05,
+    readout="ball",
     two_way_prediction=False,
     targets_per_team=10,
     geometric_width=1.5,
@@ -106,11 +111,13 @@ DEFAULT_TRAIN_CONFIG = LGPSTrainConfig(
     activation_checkpointing=False,
     block_compilation=True,
     drop_neither=False,
+    random_augmentation=True,
+    random_team_switching=True,
     entity_masking=["players", "context"],
     batch_size=8192,
-    validation_batch_size=8192,
+    validation_batch_size=92672,
     effective_batch_size=65536,
-    epochs=10,
+    epochs=24,
     learning_rate=0.0003,
     min_learning_rate=0.000001,
     weight_decay=0.01,
@@ -118,21 +125,7 @@ DEFAULT_TRAIN_CONFIG = LGPSTrainConfig(
     train_split=0.95,
     val_split=0.05,
     log_interval=100,
-    aux_tasks=[
-        LGPSBallStateAux.Settings(
-            future_frames=(1, 5, 10, 20),
-            hidden_dim=None,
-            num_hidden_layers=1,
-            dropout=0.0,
-            activation='gelu',
-            loss_beta=1.0,
-            continuous_loss_weight=1.0,
-            rotation_loss_weight=1.0,
-        ),
-        LGPSNextTouchAux.Settings()
-    ],
-    gradnorm_alpha=1.5,
-    gradnorm_momentum=0.9,
+    aux_tasks=None,
     store_model_checkpoint=True
 )
 

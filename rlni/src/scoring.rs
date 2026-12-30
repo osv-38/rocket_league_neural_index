@@ -1,52 +1,52 @@
-//! Frame interval preparation and RLNI aggregation.
-//!
-//! This module turns frame timing columns into segment boundaries and elapsed
-//! seconds. It also accumulates LGPS coalition predictions into Shapley
-//! contributions, goal contributions, frame
-//! changes, and player scores.
+// Frame interval preparation and RLNI aggregation.
+//
+// This module turns frame timing columns into segment boundaries and elapsed
+// seconds. It also accumulates LGPS coalition predictions into Shapley
+// contributions, goal contributions, frame
+// changes, and player scores.
 
 use std::backtrace::Backtrace;
 use std::fmt::{self, Display, Formatter};
 
 use crate::coalitions::{CHANNELS, CoalitionDesign};
 
-/// Number of goal-rate channels used for team goal contributions.
+// Number of goal-probability channels used for team goal contributions.
 const GOAL_CHANNELS: usize = 2;
 
-/// Reason a scoring calculation failed.
+// Reason a scoring calculation failed.
 #[derive(Debug)]
 enum ScoringErrorKind {
-    /// Horizon was finite but not positive, or was not finite.
+    // Horizon was finite but not positive, or was not finite.
     InvalidHorizon { horizon: f64 },
-    /// Source frequency was not finite and positive.
+    // Source frequency was not finite and positive.
     InvalidSourceHz { source_hz: f64 },
-    /// Sample rate was outside `(0, source_hz]`.
+    // Sample rate was outside `(0, source_hz]`.
     InvalidSampleRate { sample_rate: f64, source_hz: f64 },
-    /// A column did not have the frame count length.
+    // A column did not have the frame count length.
     MismatchedLength {
         field: &'static str,
         expected: usize,
         actual: usize,
     },
-    /// Team index was neither zero nor one.
+    // Team index was neither zero nor one.
     InvalidTeam { value: u8 },
-    /// Team list length did not match the player count.
+    // Team list length did not match the player count.
     InvalidTeamCount { players: usize, teams: usize },
-    /// Frame index pointed outside the roster frame range.
+    // Frame index pointed outside the roster frame range.
     InvalidFrameIndex { frame: usize, count: usize },
-    /// Prediction array length did not match the plan.
+    // Prediction array length did not match the plan.
     InvalidPredictionLength { expected: usize, actual: usize },
-    /// Boundary predictions were submitted more than once.
+    // Boundary predictions were submitted more than once.
     BoundaryAlreadySubmitted,
-    /// Boundary predictions were missing at finish time.
+    // Boundary predictions were missing at finish time.
     MissingBoundary,
-    /// The full coalition mask was absent from the needed masks.
+    // The full coalition mask was absent from the needed masks.
     MissingFullCoalition { mask: u32 },
-    /// Segment numbering exceeded the signed 64-bit range.
+    // Segment numbering exceeded the signed 64-bit range.
     SegmentOverflow { offset: i64 },
 }
 
-/// Error returned when scoring inputs are invalid.
+// Error returned when scoring inputs are invalid.
 #[derive(Debug)]
 pub(crate) struct ScoringError {
     kind: ScoringErrorKind,
@@ -192,54 +192,28 @@ impl Display for ScoringError {
 
 impl std::error::Error for ScoringError {}
 
-/// Validated horizon used to convert goal probability into a goal rate.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum GoalHorizon {
-    /// Open horizon: probabilities already describe the next goal.
-    Open,
-    /// Finite horizon measured in seconds.
-    Finite(f64),
-}
-
-impl GoalHorizon {
-    /// Convert an optional protocol horizon into a validated horizon.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when a finite horizon is not positive and
-    /// finite.
-    pub(crate) fn from_option(horizon: Option<f64>) -> Result<Self, ScoringError> {
-        match horizon {
-            None => Ok(Self::Open),
-            Some(value) if value.is_finite() && value > 0.0 => Ok(Self::Finite(value)),
-            Some(value) => Err(ScoringError::invalid_horizon(value)),
-        }
-    }
-
-    /// Convert a probability into a rate for this horizon.
-    pub(crate) fn rate(self, probability: f64) -> f64 {
-        match self {
-            Self::Open => probability,
-            Self::Finite(horizon) => probability / horizon,
-        }
+pub(crate) fn validate_horizon(horizon: Option<f64>) -> Result<(), ScoringError> {
+    match horizon {
+        Some(value) if !value.is_finite() || value <= 0.0 => Err(ScoringError::invalid_horizon(value)),
+        _ => Ok(()),
     }
 }
 
-/// One of the two teams in a match.
+// One of the two teams in a match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Team {
-    /// Blue team, index zero.
+    // Blue team, index zero.
     Blue,
-    /// Orange team, index one.
+    // Orange team, index one.
     Orange,
 }
 
 impl Team {
-    /// Convert a protocol team index into a team.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when the value is not zero or one.
+    // Convert a protocol team index into a team.
+    //
+    // # Errors
+    //
+    // Returns [`ScoringError`] when the value is not zero or one.
     pub(crate) fn from_index(index: u8) -> Result<Self, ScoringError> {
         match index {
             0 => Ok(Self::Blue),
@@ -248,7 +222,7 @@ impl Team {
         }
     }
 
-    /// Return the team index used in goal contribution arrays.
+    // Return the team index used in goal contribution arrays.
     pub(crate) fn index(self) -> usize {
         match self {
             Self::Blue => 0,
@@ -256,7 +230,7 @@ impl Team {
         }
     }
 
-    /// Return the opposing team.
+    // Return the opposing team.
     pub(crate) fn opponent(self) -> Self {
         match self {
             Self::Blue => Self::Orange,
@@ -274,24 +248,24 @@ impl Display for Team {
     }
 }
 
-/// Column inputs used to calculate frame intervals.
+// Column inputs used to calculate frame intervals.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct IntervalInput<'a> {
-    /// Frame numbers in source ticks.
+    // Frame numbers in source ticks.
     pub(crate) ticks: &'a [i64],
-    /// Optional sampled frame tick markers.
+    // Optional sampled frame tick markers.
     pub(crate) sample_ticks: Option<&'a [Option<f64>]>,
-    /// Optional stint identifiers.
+    // Optional stint identifiers.
     pub(crate) stint_ids: Option<&'a [Option<f64>]>,
-    /// Optional blue scores.
+    // Optional blue scores.
     pub(crate) blue_scores: Option<&'a [Option<f64>]>,
-    /// Optional orange scores.
+    // Optional orange scores.
     pub(crate) orange_scores: Option<&'a [Option<f64>]>,
-    /// Optional source timestamps in seconds.
+    // Optional source timestamps in seconds.
     pub(crate) source_times: Option<&'a [Option<f64>]>,
 }
 
-/// Per-frame boundary flags and elapsed seconds for a roster segment.
+// Per-frame boundary flags and elapsed seconds for a roster segment.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Intervals {
     breaks: Vec<bool>,
@@ -301,38 +275,38 @@ pub(crate) struct Intervals {
 }
 
 impl Intervals {
-    /// Return the frame boundary flags.
+    // Return the frame boundary flags.
     pub(crate) fn breaks(&self) -> &[bool] {
         &self.breaks
     }
 
-    /// Return the elapsed seconds since the previous sampled frame.
+    // Return the elapsed seconds since the previous sampled frame.
     pub(crate) fn seconds(&self) -> &[f64] {
         &self.seconds
     }
 
-    /// Return frame indices that form valid transitions.
+    // Return frame indices that form valid transitions.
     pub(crate) fn valid(&self) -> &[usize] {
         &self.valid
     }
 
-    /// Return frame indices that start new segments.
+    // Return frame indices that start new segments.
     pub(crate) fn boundary(&self) -> &[usize] {
         &self.boundary
     }
 
-    /// Return the number of frames covered by these intervals.
+    // Return the number of frames covered by these intervals.
     pub(crate) fn frame_count(&self) -> usize {
         self.breaks.len()
     }
 }
 
-/// Calculate frame breaks and elapsed seconds from timing columns.
-///
-/// # Errors
-///
-/// Returns [`ScoringError`] when the sample rate, source frequency, or timing
-/// column lengths are invalid.
+// Calculate frame breaks and elapsed seconds from timing columns.
+//
+// # Errors
+//
+// Returns [`ScoringError`] when the sample rate, source frequency, or timing
+// column lengths are invalid.
 pub(crate) fn compute_intervals(
     input: &IntervalInput<'_>,
     sample_rate: f64,
@@ -429,12 +403,12 @@ pub(crate) fn compute_intervals(
     })
 }
 
-/// Convert boundary flags into segment numbers starting at an offset.
-///
-/// # Errors
-///
-/// Returns [`ScoringError`] when segment numbering overflows a signed
-/// 64-bit integer.
+// Convert boundary flags into segment numbers starting at an offset.
+//
+// # Errors
+//
+// Returns [`ScoringError`] when segment numbering overflows a signed
+// 64-bit integer.
 pub(crate) fn segment_ids(breaks: &[bool], offset: i64) -> Result<(Vec<i64>, i64), ScoringError> {
     let mut segments = Vec::with_capacity(breaks.len());
     let mut cumulative = 0_i64;
@@ -458,12 +432,11 @@ pub(crate) fn segment_ids(breaks: &[bool], offset: i64) -> Result<(Vec<i64>, i64
     Ok((segments, next_segment))
 }
 
-/// Accumulates coalition predictions and computes RLNI outputs for one roster.
+// Accumulates coalition predictions and computes RLNI outputs for one roster.
 #[derive(Debug)]
 pub(crate) struct RosterAccumulator {
     count: usize,
     players: usize,
-    horizon: GoalHorizon,
     teams: Vec<Team>,
     design: CoalitionDesign,
     observed: Vec<f64>,
@@ -473,17 +446,16 @@ pub(crate) struct RosterAccumulator {
 }
 
 impl RosterAccumulator {
-    /// Create an accumulator with NaN-filled output arrays.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when the team list does not match the player
-    /// count.
+    // Create an accumulator with NaN-filled output arrays.
+    //
+    // # Errors
+    //
+    // Returns [`ScoringError`] when the team list does not match the player
+    // count.
     pub(crate) fn new(
         count: usize,
         design: CoalitionDesign,
         teams: Vec<Team>,
-        horizon: GoalHorizon,
     ) -> Result<Self, ScoringError> {
         let players = design.players().as_usize();
 
@@ -494,7 +466,6 @@ impl RosterAccumulator {
         Ok(Self {
             count,
             players,
-            horizon,
             teams,
             design,
             observed: vec![f64::NAN; count * CHANNELS],
@@ -504,22 +475,22 @@ impl RosterAccumulator {
         })
     }
 
-    /// Return the coalition masks needed for inference.
+    // Return the coalition masks needed for inference.
     pub(crate) fn coalition_masks(&self) -> &[u32] {
         self.design.masks()
     }
 
-    /// Return the full coalition mask used for observed predictions.
+    // Return the full coalition mask used for observed predictions.
     pub(crate) fn full_mask(&self) -> u32 {
         self.design.full_mask()
     }
 
-    /// Store predictions for boundary frames at the full coalition mask.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when predictions were already submitted, have
-    /// the wrong length, or refer to an invalid frame.
+    // Store predictions for boundary frames at the full coalition mask.
+    //
+    // # Errors
+    //
+    // Returns [`ScoringError`] when predictions were already submitted, have
+    // the wrong length, or refer to an invalid frame.
     pub(crate) fn add_boundary(
         &mut self,
         frames: &[usize],
@@ -553,12 +524,12 @@ impl RosterAccumulator {
         Ok(())
     }
 
-    /// Store predictions for one batch of valid transition frames.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when the seconds length, prediction length,
-    /// frame index, or coalition masks are inconsistent with the plan.
+    // Store predictions for one batch of valid transition frames.
+    //
+    // # Errors
+    //
+    // Returns [`ScoringError`] when the seconds length, prediction length,
+    // frame index, or coalition masks are inconsistent with the plan.
     pub(crate) fn add_batch(
         &mut self,
         frames: &[usize],
@@ -615,8 +586,8 @@ impl RosterAccumulator {
                 let beta_base = (frame * self.players + player) * CHANNELS;
                 self.beta[beta_base..beta_base + CHANNELS].copy_from_slice(&beta);
                 let goal_base = (frame * self.players + player) * GOAL_CHANNELS;
-                self.goal_contributions[goal_base] = self.horizon.rate(beta[0]) * frame_seconds;
-                self.goal_contributions[goal_base + 1] = self.horizon.rate(beta[1]) * frame_seconds;
+                self.goal_contributions[goal_base] = beta[0] * frame_seconds;
+                self.goal_contributions[goal_base + 1] = beta[1] * frame_seconds;
             }
 
             let full_base = (frame_position * mask_count + full_index) * CHANNELS;
@@ -628,17 +599,16 @@ impl RosterAccumulator {
         Ok(())
     }
 
-    /// Compute frame changes and player arrays.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScoringError`] when boundary predictions are missing or the
-    /// boundary flags do not match the frame count.
+    // Compute frame changes and player arrays.
+    //
+    // # Errors
+    //
+    // Returns [`ScoringError`] when boundary predictions are missing or the
+    // boundary flags do not match the frame count.
     pub(crate) fn finish(self, breaks: &[bool]) -> Result<RosterOutput, ScoringError> {
         let Self {
             count,
             players,
-            horizon: _,
             teams,
             design: _,
             observed,
@@ -719,31 +689,31 @@ impl RosterAccumulator {
     }
 }
 
-/// Computed frame values for one roster.
+// Computed frame values for one roster.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RosterOutput {
-    /// Observed probabilities flattened as `frames * channels`.
+    // Observed probabilities flattened as `frames * channels`.
     pub(crate) observed: Vec<f64>,
-    /// Frame probability changes flattened as `frames * channels`.
+    // Frame probability changes flattened as `frames * channels`.
     pub(crate) delta: Vec<f64>,
-    /// Per-player outputs in coalition bit order.
+    // Per-player outputs in coalition bit order.
     pub(crate) players: Vec<PlayerOutput>,
 }
 
-/// Computed frame arrays for one player.
+// Computed frame arrays for one player.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PlayerOutput {
-    /// Goal probability added for the player's own team per frame.
+    // Goal probability added for the player's own team per frame.
     pub(crate) added: Vec<f64>,
-    /// Goal probability lost to the opposing team per frame.
+    // Goal probability lost to the opposing team per frame.
     pub(crate) lost: Vec<f64>,
-    /// Net goal probability `added - lost` per frame.
+    // Net goal probability `added - lost` per frame.
     pub(crate) net: Vec<f64>,
-    /// First-order probability coefficients flattened as `frames * channels`.
+    // First-order probability coefficients flattened as `frames * channels`.
     pub(crate) channels: Vec<f64>,
 }
 
-/// Check that an optional timing column matches the frame count.
+// Check that an optional timing column matches the frame count.
 fn check_length(
     field: &'static str,
     expected: usize,
@@ -759,7 +729,7 @@ fn check_length(
     }
 }
 
-/// Subtract two optional timing values, propagating a missing value.
+// Subtract two optional timing values, propagating a missing value.
 fn optional_difference(previous: Option<f64>, current: Option<f64>) -> Option<f64> {
     match (previous, current) {
         (Some(previous), Some(current)) => Some(current - previous),
@@ -830,19 +800,11 @@ mod tests {
     }
 
     #[test]
-    fn horizon_validation_and_rates() {
-        assert_eq!(
-            GoalHorizon::from_option(None).expect("open horizon"),
-            GoalHorizon::Open
-        );
-        assert_eq!(
-            GoalHorizon::from_option(Some(4.0)).expect("finite horizon"),
-            GoalHorizon::Finite(4.0)
-        );
-        assert!(GoalHorizon::from_option(Some(0.0)).is_err());
-        assert!(GoalHorizon::from_option(Some(f64::NAN)).is_err());
-        assert_close(GoalHorizon::Open.rate(0.4), 0.4);
-        assert_close(GoalHorizon::Finite(4.0).rate(0.4), 0.1);
+    fn horizon_validation() {
+        assert!(validate_horizon(None).is_ok());
+        assert!(validate_horizon(Some(4.0)).is_ok());
+        assert!(validate_horizon(Some(0.0)).is_err());
+        assert!(validate_horizon(Some(f64::NAN)).is_err());
     }
 
     #[test]
@@ -850,9 +812,8 @@ mod tests {
         let players = PlayerCount::new(2).expect("valid players");
         let design = CoalitionDesign::new(players, DecompositionMode::Exact);
         let teams = vec![Team::Blue, Team::Orange];
-        let horizon = GoalHorizon::Finite(2.0);
         let mut accumulator =
-            RosterAccumulator::new(2, design, teams, horizon).expect("accumulator");
+            RosterAccumulator::new(2, design, teams).expect("accumulator");
         let masks = accumulator.coalition_masks().to_vec();
         assert_eq!(masks, vec![0, 1, 2, 3]);
         assert_eq!(accumulator.full_mask(), 3);
@@ -906,12 +867,12 @@ mod tests {
             );
         }
         assert!(blue_player.net[0].is_nan());
-        assert_close(blue_player.added[1], player_zero[0] / 2.0 * 1.5);
-        assert_close(blue_player.lost[1], player_zero[1] / 2.0 * 1.5);
-        assert_close(blue_player.net[1], 0.15);
-        assert_close(orange_player.added[1], player_one[1] / 2.0 * 1.5);
-        assert_close(orange_player.lost[1], player_one[0] / 2.0 * 1.5);
-        assert_close(orange_player.net[1], 0.075);
+        assert_close(blue_player.added[1], player_zero[0] * 1.5);
+        assert_close(blue_player.lost[1], player_zero[1] * 1.5);
+        assert_close(blue_player.net[1], 0.30);
+        assert_close(orange_player.added[1], player_one[1] * 1.5);
+        assert_close(orange_player.lost[1], player_one[0] * 1.5);
+        assert_close(orange_player.net[1], 0.15);
     }
 
     #[test]
@@ -919,7 +880,7 @@ mod tests {
         let players = PlayerCount::new(2).expect("valid players");
         let design = CoalitionDesign::new(players, DecompositionMode::Exact);
         let accumulator =
-            RosterAccumulator::new(2, design.clone(), vec![Team::Blue], GoalHorizon::Open);
+            RosterAccumulator::new(2, design.clone(), vec![Team::Blue]);
         assert!(accumulator.is_err());
         assert!(Team::from_index(2).is_err());
 
@@ -927,13 +888,12 @@ mod tests {
             2,
             design.clone(),
             vec![Team::Blue, Team::Orange],
-            GoalHorizon::Open,
         )
         .expect("accumulator");
         assert!(unfinished.finish(&[true, false]).is_err());
 
         let mut accumulator =
-            RosterAccumulator::new(2, design, vec![Team::Blue, Team::Orange], GoalHorizon::Open)
+            RosterAccumulator::new(2, design, vec![Team::Blue, Team::Orange])
                 .expect("accumulator");
         assert!(accumulator.add_boundary(&[2], &[0.0; 3]).is_err());
         assert!(accumulator.add_boundary(&[0], &[0.0]).is_err());

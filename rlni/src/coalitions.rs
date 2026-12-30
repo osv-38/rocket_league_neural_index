@@ -1,24 +1,24 @@
-//! Coalition designs for exact and approximate Shapley values.
+// Coalition designs for exact and approximate Shapley values.
 
 use std::backtrace::Backtrace;
 use std::fmt::{self, Display, Formatter};
 
 use serde::Deserialize;
 
-/// Maximum number of players in a Rocket League roster.
+// Maximum number of players in a Rocket League roster.
 pub(crate) const MAX_PLAYERS: u32 = 6;
 
-/// Number of outcome channels produced by LGPS after collapsing.
+// Number of outcome channels produced by LGPS after collapsing.
 pub(crate) const CHANNELS: usize = 3;
 
-/// Reason a coalition design or decomposition failed.
+// Reason a coalition design or decomposition failed.
 #[derive(Debug)]
 enum CoalitionErrorKind {
-    /// Player count was outside the supported roster size.
+    // Player count was outside the supported roster size.
     InvalidPlayerCount { players: u32 },
 }
 
-/// Error returned when coalition inputs are invalid.
+// Error returned when coalition inputs are invalid.
 #[derive(Debug)]
 pub(crate) struct CoalitionError {
     kind: CoalitionErrorKind,
@@ -55,17 +55,17 @@ impl Display for CoalitionError {
 
 impl std::error::Error for CoalitionError {}
 
-/// Validated number of players in a roster.
+// Validated number of players in a roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct PlayerCount(u32);
 
 impl PlayerCount {
-    /// Create a player count in the supported roster range.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoalitionError`] when `players` is zero or exceeds
-    /// [`MAX_PLAYERS`].
+    // Create a player count in the supported roster range.
+    //
+    // # Errors
+    //
+    // Returns [`CoalitionError`] when `players` is zero or exceeds
+    // [`MAX_PLAYERS`].
     pub(crate) fn new(players: u32) -> Result<Self, CoalitionError> {
         if (1..=MAX_PLAYERS).contains(&players) {
             Ok(Self(players))
@@ -74,12 +74,12 @@ impl PlayerCount {
         }
     }
 
-    /// Return the player count as a `usize`.
+    // Return the player count as a `usize`.
     pub(crate) fn as_usize(self) -> usize {
         self.0 as usize
     }
 
-    /// Return the number of coalition masks for this roster.
+    // Return the number of coalition masks for this roster.
     pub(crate) fn coalition_count(self) -> usize {
         1usize << self.0
     }
@@ -91,20 +91,20 @@ impl Display for PlayerCount {
     }
 }
 
-/// Weighting scheme used to calculate first-order decomposition coefficients.
+// Weighting scheme used to calculate first-order decomposition coefficients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DecompositionMode {
-    /// Evaluate every coalition with the Shapley weights.
+    // Evaluate every coalition with the Shapley weights.
     #[default]
     Exact,
-    /// Evaluate empty, singleton, leave-one-out, and full coalitions, and use
-    /// the constrained additive projection over those rows.
+    // Evaluate empty, singleton, leave-one-out, and full coalitions, and use
+    // the constrained additive projection over those rows.
     Approximate,
 }
 
 impl DecompositionMode {
-    /// Return the lowercase protocol name of the mode.
+    // Return the lowercase protocol name of the mode.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
@@ -119,11 +119,11 @@ impl Display for DecompositionMode {
     }
 }
 
-/// Precomputed first-order decomposition operator for a coalition design.
-///
-/// The operator has shape `players * masks.len()`. Each row maps coalition
-/// values to one player's Shapley contribution:
-/// `beta_i = sum_m operator[i, m] * value(mask_m)`.
+// Precomputed first-order decomposition operator for a coalition design.
+//
+// The operator has shape `players * masks.len()`. Each row maps coalition
+// values to one player's Shapley contribution:
+// `beta_i = sum_m operator[i, m] * value(mask_m)`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CoalitionDesign {
     players: PlayerCount,
@@ -134,7 +134,7 @@ pub(crate) struct CoalitionDesign {
 }
 
 impl CoalitionDesign {
-    /// Precompute player contributions in mask order.
+    // Precompute player contributions in mask order.
     pub(crate) fn new(players: PlayerCount, mode: DecompositionMode) -> Self {
         let count = players.as_usize();
         let size = players.coalition_count();
@@ -151,41 +151,41 @@ impl CoalitionDesign {
         }
     }
 
-    /// Return the number of players in this design.
+    // Return the number of players in this design.
     pub(crate) fn players(&self) -> PlayerCount {
         self.players
     }
 
-    /// Return the coalition masks needed for inference.
+    // Return the coalition masks needed for inference.
     pub(crate) fn masks(&self) -> &[u32] {
         &self.masks
     }
 
-    /// Return the decomposition mode used to build this design.
+    // Return the decomposition mode used to build this design.
     #[cfg(test)]
     pub(crate) fn mode(&self) -> DecompositionMode {
         self.mode
     }
 
-    /// Return the mask containing every player.
+    // Return the mask containing every player.
     pub(crate) fn full_mask(&self) -> u32 {
         self.full_mask
     }
 
-    /// Return one player's operator row in mask order.
+    // Return one player's operator row in mask order.
     pub(crate) fn operator_row(&self, player: usize) -> &[f64] {
         let row = player * self.masks.len();
         &self.operator[row..row + self.masks.len()]
     }
 
-    /// Return one operator coefficient for a player and mask position.
+    // Return one operator coefficient for a player and mask position.
     #[cfg(test)]
     pub(crate) fn operator_value(&self, player: usize, mask_index: usize) -> f64 {
         self.operator_row(player)[mask_index]
     }
 }
 
-/// Generate sorted, unique coalition masks for a decomposition mode.
+// Generate sorted, unique coalition masks for a decomposition mode.
 fn coalition_masks(count: usize, full_mask: u32, mode: DecompositionMode) -> Vec<u32> {
     match mode {
         DecompositionMode::Exact => (0..=full_mask).collect(),
@@ -207,9 +207,9 @@ fn coalition_masks(count: usize, full_mask: u32, mode: DecompositionMode) -> Vec
     }
 }
 
-/// Exact Shapley averages over predecessor sizes, then over sets of that size.
-/// For sparse designs, average the first and last marginal contributions
-/// and split the remaining total equally (endpoint KernelSHAP).
+// Exact Shapley averages over predecessor sizes, then over sets of that size.
+// For sparse designs, average the first and last marginal contributions
+// and split the remaining total equally (endpoint KernelSHAP).
 fn decomposition_operator(masks: &[u32], players: usize, full: u32) -> Vec<f64> {
     let n = players as f64;
     let mut operator = Vec::with_capacity(players * masks.len());

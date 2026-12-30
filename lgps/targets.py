@@ -189,7 +189,8 @@ def temporal_targets(
             # For a finite horizon, the last team bucket also carries the
             # overflow tail. This avoids dropping scoring examples whose goal
             # occurs after the final explicit time edge.
-            valid_values[:, targets_per_team - 1] += tail
+            last_bucket = (teams[rows] + 1) * targets_per_team - 1
+            valid_values[np.arange(rows.size), last_bucket] += tail
 
         values[rows] = valid_values
 
